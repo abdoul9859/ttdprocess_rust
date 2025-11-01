@@ -1,8 +1,11 @@
 use eframe::egui;
 use polars::prelude::*;
+use anyhow::Result;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::fs;
 use std::thread;
 use std::collections::HashMap;
+use chrono::{Utc, TimeZone, Datelike};
 
 use crate::types::*;
 use crate::data_loader;
@@ -47,8 +50,6 @@ pub struct TTDProcessApp {
     #[allow(dead_code)]
     agg_operation: AggregationOperation,
     #[allow(dead_code)]
-    agg_result: Option<DataFrame>,
-    #[allow(dead_code)]
     pattern_input: String,
     is_loading: bool,
     progress_message: String,
@@ -79,20 +80,26 @@ pub struct TTDProcessApp {
     // UI Agrégation cumul
     agg_period_ui: crate::types::AggregationPeriod,
     agg_custom_hours: i64,
+    agg_use_custom: bool,
     agg_result: Option<DataFrame>,
+    // Séries à tracer dans la visualisation d'agrégation (vide par défaut => ne rien afficher)
+    agg_plot_columns: Vec<String>,
     // Communication asynchrone
     data_sender: Sender<AsyncEvent>,
     data_receiver: Receiver<AsyncEvent>,
 }
 
 impl TTDProcessApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config = ProjectConfig::default();
         let pattern_str = config.pattern.iter()
             .map(|x| x.to_string())
             .collect::<Vec<_>>()
             .join(",");
         
+        // Installer des polices étendues (Windows) pour mieux rendre emojis et exposants
+        Self::install_system_fonts(&cc.egui_ctx);
+
         // Canal pour chargements/traitements asynchrones
         let (data_sender, data_receiver) = mpsc::channel::<AsyncEvent>();
         
@@ -112,7 +119,6 @@ impl TTDProcessApp {
             selected_columns: Vec::new(),
             agg_period: AggregationPeriod::Daily,
             agg_operation: AggregationOperation::Mean,
-            agg_result: None,
             pattern_input: pattern_str,
             is_loading: false,
             progress_message: String::new(),
@@ -134,7 +140,9 @@ impl TTDProcessApp {
             current_aggregations: None,
             agg_period_ui: crate::types::AggregationPeriod::Daily,
             agg_custom_hours: 24,
+            agg_use_custom: false,
             agg_result: None,
+            agg_plot_columns: Vec::new(),
             data_sender,
             data_receiver,
         };
@@ -147,6 +155,141 @@ impl TTDProcessApp {
         app.load_scenarios_from_disk();
         
         app
+    }
+
+    fn install_system_fonts(ctx: &egui::Context) {
+        let mut fonts = egui::FontDefinitions::default();
+
+        // Essayer d'ajouter des polices Windows si disponibles
+        let candidates = [
+            ("Segoe UI Emoji", r"C:\\Windows\\Fonts\\seguiemj.ttf"),
+            ("Segoe UI Symbol", r"C:\\Windows\\Fonts\\seguisym.ttf"),
+            ("Segoe UI", r"C:\\Windows\\Fonts\\segoeui.ttf"),
+        ];
+
+        for (name, path) in candidates.iter() {
+            if let Ok(bytes) = fs::read(path) {
+                fonts.font_data.insert((*name).to_string(), egui::FontData::from_owned(bytes));
+                // Ajouter comme fallback pour proportionnel et monospace
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Proportional)
+                    .or_default()
+                    .push((*name).to_string());
+                fonts
+                    .families
+                    .entry(egui::FontFamily::Monospace)
+                    .or_default()
+                    .push((*name).to_string());
+            }
+        }
+
+        ctx.set_fonts(fonts);
+    }
+
+    /// Calcule les cumuls de flux (intégration du débit horaire) par période prédéfinie
+    /// ou par fenêtre personnalisée en heures.
+    fn compute_cumulative(
+        sap_flow: &DataFrame,
+        period: Option<crate::types::AggregationPeriod>,
+        custom_hours: i64,
+    ) -> Result<DataFrame> {
+        // Vérifications de base
+        if !sap_flow.get_column_names().contains(&"TIMESTAMP") {
+            anyhow::bail!("TIMESTAMP manquant dans sap_flow");
+        }
+
+        // Colonnes numériques à intégrer (toutes sauf TIMESTAMP)
+        let value_cols: Vec<String> = sap_flow
+            .get_column_names()
+            .iter()
+            .filter(|&c| *c != "TIMESTAMP")
+            .filter(|&c| sap_flow.column(c).ok().and_then(|s| s.f64().ok()).is_some())
+            .map(|s| s.to_string())
+            .collect();
+        if value_cols.is_empty() {
+            anyhow::bail!("Aucune colonne numérique à agréger");
+        }
+
+        // Extraire timestamps et calculer delta_heure entre lignes successives
+        let ts_col = sap_flow.column("TIMESTAMP")?;
+        let ts = ts_col.datetime()?;
+        let mut dth: Vec<f64> = vec![0.0; sap_flow.height()];
+        for i in 0..sap_flow.height().saturating_sub(1) {
+            if let (Some(a), Some(b)) = (ts.get(i), ts.get(i + 1)) {
+                let dh = (b - a) as f64 / 1_000_000.0 / 3600.0; // micros -> heures
+                dth[i] = if dh.is_finite() && dh > 0.0 { dh } else { 0.0 };
+            }
+        }
+        // Dernière ligne: réutiliser le delta précédent si possible
+        if sap_flow.height() > 1 {
+            dth[sap_flow.height() - 1] = dth[sap_flow.height() - 2];
+        }
+
+        // Construire la clé de groupe pour chaque ligne
+        let mut keys: Vec<String> = Vec::with_capacity(sap_flow.height());
+        let base_ts = ts.get(0).unwrap_or(0);
+        for i in 0..sap_flow.height() {
+            let key = if let Some(t) = ts.get(i) {
+                let secs = t / 1_000_000;
+                let dt = Utc.timestamp_opt(secs, 0).unwrap();
+                match period {
+                    Some(crate::types::AggregationPeriod::Daily) => dt.format("%Y-%m-%d").to_string(),
+                    Some(crate::types::AggregationPeriod::Weekly) => format!("{}-W{:02}", dt.iso_week().year(), dt.iso_week().week()),
+                    Some(crate::types::AggregationPeriod::Monthly) => dt.format("%Y-%m").to_string(),
+                    Some(crate::types::AggregationPeriod::Yearly) => dt.format("%Y").to_string(),
+                    None => {
+                        // Fenêtre personnalisée en heures: binner depuis le premier timestamp
+                        let bin_secs = custom_hours.max(1) * 3600;
+                        let bin_idx = ((t - base_ts) / 1_000_000) / bin_secs;
+                        format!("Bin {} ({}h)", bin_idx, custom_hours)
+                    }
+                }
+            } else {
+                "NA".to_string()
+            };
+            keys.push(key);
+        }
+
+        // Accumuler: somme (valeur_horaire * delta_heure) par clé et par colonne
+        let mut groups: HashMap<String, HashMap<String, f64>> = HashMap::new();
+        for (row_idx, key) in keys.iter().enumerate() {
+            let entry = groups.entry(key.clone()).or_insert_with(HashMap::new);
+            let dt_h = dth[row_idx];
+            if dt_h <= 0.0 { continue; }
+            for col in &value_cols {
+                if let Ok(series) = sap_flow.column(col) {
+                    if let Ok(vals) = series.f64() {
+                        if let Some(v) = vals.get(row_idx) {
+                            *entry.entry(col.clone()).or_insert(0.0) += v * dt_h;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ordonner les clés
+        let mut unique_keys: Vec<String> = groups.keys().cloned().collect();
+        unique_keys.sort();
+
+        // Construire le DataFrame résultat
+        let period_series = Series::new("PERIOD", unique_keys.clone());
+        let mut out_cols: Vec<Series> = vec![period_series];
+        for col in &value_cols {
+            let mut accum: Vec<f64> = Vec::with_capacity(unique_keys.len());
+            for k in &unique_keys {
+                let v = groups
+                    .get(k)
+                    .and_then(|m| m.get(col))
+                    .cloned()
+                    .unwrap_or(0.0);
+                accum.push(v);
+            }
+            out_cols.push(Series::new(col, accum));
+        }
+
+        let df = DataFrame::new(out_cols)?;
+        Ok(df)
     }
 
     fn add_log(&mut self, level: LogLevel, message: String) {
@@ -1868,16 +2011,16 @@ impl eframe::App for TTDProcessApp {
                     
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         // Barre d'onglets pour les étapes
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tslope, "1️⃣ Tslope");
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Baseline, "2️⃣ Baseline");
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::DeltaT, "3️⃣ Delta-T");
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::T600, "4️⃣ T600");
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tm, "5️⃣ Tm");
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::STm, "6️⃣ sTm");
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tmi, "7️⃣ Tmi");
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::K, "8️⃣ K");
-                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::SapFlow, "9️⃣ Flux");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tslope, "🧮 Tslope");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Baseline, "📏 Baseline");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::DeltaT, "🌡️ Delta-T");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::T600, "⏰ T600");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tm, "🌙 Tm");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::STm, "📈 sTm");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tmi, "🔄 Tmi");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::K, "📊 K");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::SapFlow, "🌊 Flux");
                         });
                         
                         ui.separator();
@@ -2243,7 +2386,7 @@ impl eframe::App for TTDProcessApp {
                                     ui.add_space(5.0);
                                     ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
                                     ui.add_space(10.0);
-                                    self.show_dataframe_preview(ui, df, "SapFlow");
+                                    self.show_dataframe_preview(ui, df, "Ju (l·dm⁻²·h⁻¹)");
                                 }
                             }
                         }
@@ -2266,6 +2409,202 @@ impl eframe::App for TTDProcessApp {
                     });
                 }
                 AppTab::Aggregations => {
+                    ui.heading("📊 Agrégations - Cumul Ju (l·dm⁻²)");
+                    ui.separator();
+                    
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.group(|ui| {
+                            ui.heading("⚙ Paramètres de cumul");
+                            ui.separator();
+                            
+                            ui.horizontal(|ui| {
+                                ui.label("Période prédéfinie:");
+                                egui::ComboBox::from_id_source("agg_period_combo")
+                                    .selected_text(match self.agg_period_ui {
+                                        crate::types::AggregationPeriod::Daily => "Journalier",
+                                        crate::types::AggregationPeriod::Weekly => "Hebdomadaire",
+                                        crate::types::AggregationPeriod::Monthly => "Mensuel",
+                                        crate::types::AggregationPeriod::Yearly => "Annuel",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.agg_period_ui, crate::types::AggregationPeriod::Daily, "Journalier");
+                                        ui.selectable_value(&mut self.agg_period_ui, crate::types::AggregationPeriod::Weekly, "Hebdomadaire");
+                                        ui.selectable_value(&mut self.agg_period_ui, crate::types::AggregationPeriod::Monthly, "Mensuel");
+                                        ui.selectable_value(&mut self.agg_period_ui, crate::types::AggregationPeriod::Yearly, "Annuel");
+                                    });
+                            });
+                            
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.agg_use_custom, "Fenêtre personnalisée (heures)");
+                                ui.add_enabled_ui(self.agg_use_custom, |ui| {
+                                    ui.add(egui::DragValue::new(&mut self.agg_custom_hours).speed(1).range(1..=24*365));
+                                });
+                            });
+                            
+                            ui.add_space(6.0);
+                            let can_calc = self.results.sap_flow.is_some();
+                            ui.add_enabled_ui(can_calc, |ui| {
+                                if ui.button("🔄 Calculer le cumul").clicked() {
+                                    if let Some(ref sap) = self.results.sap_flow {
+                                        self.agg_result = Self::compute_cumulative(sap, if self.agg_use_custom { None } else { Some(self.agg_period_ui.clone()) }, self.agg_custom_hours).ok();
+                                        if self.agg_result.is_some() {
+                                            self.add_log(LogLevel::Success, "Agrégation cumulée calculée".to_string());
+                                        } else {
+                                            self.add_log(LogLevel::Error, "Échec du calcul d'agrégation".to_string());
+                                        }
+                                    }
+                                }
+                            });
+                            if !can_calc {
+                                ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord le flux de sève dans l'onglet Calculs");
+                            }
+                        });
+                        
+                        ui.add_space(10.0);
+                        ui.group(|ui| {
+                            ui.heading("📋 Résultat (Ju cumul en l·dm⁻²)");
+                            ui.separator();
+                            if let Some(ref df) = self.agg_result {
+                                self.show_dataframe_preview(ui, df, "Agrégations Ju cumulées (l·dm⁻²)");
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.heading("📈 Visualisation du Ju cumulé (l·dm⁻²) par période");
+                                });
+                                // Liste de sélection multiple (TOTAL + colonnes) — vide = ne rien afficher
+                                egui::CollapsingHeader::new("Sélection des séries à afficher")
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        let mut items: Vec<String> = df
+                                            .get_column_names()
+                                            .into_iter()
+                                            .filter(|name| *name != "PERIOD")
+                                            .map(|s| s.to_string())
+                                            .collect();
+                                        items.sort();
+                                        items.insert(0, "TOTAL".to_string());
+
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Tout").clicked() {
+                                                self.agg_plot_columns = items.clone();
+                                            }
+                                            if ui.button("Aucun").clicked() {
+                                                self.agg_plot_columns.clear();
+                                            }
+                                        });
+                                        ui.separator();
+                                        for name in items {
+                                            let mut checked = self.agg_plot_columns.contains(&name);
+                                            if ui.checkbox(&mut checked, &name).changed() {
+                                                if checked {
+                                                    if !self.agg_plot_columns.contains(&name) {
+                                                        self.agg_plot_columns.push(name.clone());
+                                                    }
+                                                } else {
+                                                    self.agg_plot_columns.retain(|s| s != &name);
+                                                }
+                                            }
+                                        }
+                                    });
+
+                                // Construire et tracer les séries sélectionnées; si aucune sélection, n'affiche rien
+                                if let Ok(period_series) = df.column("PERIOD") {
+                                    if self.agg_plot_columns.is_empty() {
+                                        ui.colored_label(egui::Color32::from_rgb(100, 200, 255), "Sélectionnez au moins une série pour afficher le graphe.");
+                                    } else {
+                                        let labels: Vec<String> = (0..df.height())
+                                            .map(|row| period_series.get(row).map(|v| v.to_string()).unwrap_or_else(|_| "NA".to_string()))
+                                            .collect();
+
+                                        // Préparer colonnes numériques
+                                        let col_names: Vec<&str> = df.get_column_names();
+                                        let value_cols: Vec<usize> = col_names
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, &name)| name != "PERIOD")
+                                            .filter(|(i, _)| df.get_columns()[*i].dtype() == &polars::prelude::DataType::Float64)
+                                            .map(|(i, _)| i)
+                                            .collect();
+
+                                        // Calcule max pour l'échelle sur toutes les séries sélectionnées
+                                        let mut global_max = 0.0_f64;
+                                        let mut series_data: Vec<(String, Vec<f64>)> = Vec::new();
+
+                                        for sel in &self.agg_plot_columns {
+                                            let vals: Vec<f64> = if sel == "TOTAL" {
+                                                (0..df.height()).map(|row| {
+                                                    let mut sum = 0.0;
+                                                    for &ci in &value_cols {
+                                                        if let Ok(col) = df.get_columns()[ci].f64() {
+                                                            if let Some(v) = col.get(row) { sum += v; }
+                                                        }
+                                                    }
+                                                    sum
+                                                }).collect()
+                                            } else {
+                                                if let Some(ci) = col_names.iter().position(|&n| n == sel) {
+                                                    if let Ok(col) = df.get_columns()[ci].f64() {
+                                                        (0..df.height()).map(|row| col.get(row).unwrap_or(0.0)).collect()
+                                                    } else { vec![0.0; df.height()] }
+                                                } else { vec![0.0; df.height()] }
+                                            };
+                                            if let Some(m) = vals.iter().cloned().fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v)))) {
+                                                if m > global_max { global_max = m; }
+                                            }
+                                            series_data.push((sel.clone(), vals));
+                                        }
+
+                                        let (scale, suffix) = if global_max >= 1_000_000_000.0 {
+                                            (1_000_000_000.0, "G")
+                                        } else if global_max >= 1_000_000.0 {
+                                            (1_000_000.0, "M")
+                                        } else if global_max >= 1_000.0 {
+                                            (1_000.0, "k")
+                                        } else {
+                                            (1.0, "")
+                                        };
+
+                                        let y_label = format!("Ju cumulé ({}l·dm⁻²)", if suffix.is_empty() { "" } else { suffix });
+
+                                        egui_plot::Plot::new("agg_totals_plot")
+                                            .height(220.0)
+                                            .x_axis_label("Temps (période)")
+                                            .y_axis_label(y_label)
+                                            .x_axis_formatter(move |x, _| {
+                                                let idx = x.value.round() as isize;
+                                                if idx >= 0 {
+                                                    let idx = idx as usize;
+                                                    if idx < labels.len() {
+                                                        return labels[idx].clone();
+                                                    }
+                                                }
+                                                String::new()
+                                            })
+                                            .y_axis_formatter(move |y, _| { format!("{:.2}", y.value) })
+                                            .legend(egui_plot::Legend::default())
+                                            .show(ui, |plot_ui| {
+                                                // Palette simple de couleurs
+                                                let palette = [
+                                                    egui::Color32::from_rgb(52,120,246),
+                                                    egui::Color32::from_rgb(76,175,80),
+                                                    egui::Color32::from_rgb(255,193,7),
+                                                    egui::Color32::from_rgb(244,67,54),
+                                                    egui::Color32::from_rgb(156,39,176),
+                                                ];
+                                                for (i, (name, vals)) in series_data.iter().enumerate() {
+                                                    let points: Vec<[f64; 2]> = vals.iter().enumerate().map(|(j,&v)| [j as f64, v/scale]).collect();
+                                                    let line = egui_plot::Line::new(egui_plot::PlotPoints::from(points))
+                                                        .name(format!("{} ({}l·dm⁻²)", name, if suffix.is_empty(){""} else {suffix}))
+                                                        .color(palette[i % palette.len()]);
+                                                    plot_ui.line(line);
+                                                }
+                                            });
+                                    }
+                                }
+                            });
+                        });
+                    });
                 }
                 AppTab::Scenarios => {
                     ui.heading("🎬 Gestion des Scénarios");
