@@ -1,0 +1,316 @@
+                AppTab::Calculations => {
+                    ui.heading("🧮 Calculs de Flux de Sève");
+                    ui.separator();
+                    
+                    if self.data.is_none() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 193, 7),
+                            "⚠ Chargez d'abord des données dans l'onglet Importation"
+                        );
+                        return;
+                    }
+                    
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        // Barre d'onglets pour les étapes
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tslope, "1️⃣ Tslope");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Baseline, "2️⃣ Baseline");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::DeltaT, "3️⃣ Delta-T");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::T600, "4️⃣ T600");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tm, "5️⃣ Tm");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::STm, "6️⃣ sTm");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::Tmi, "7️⃣ Tmi");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::K, "8️⃣ K");
+                            ui.selectable_value(&mut self.current_calc_step, crate::types::CalcStep::SapFlow, "9️⃣ Flux");
+                        });
+                        
+                        ui.separator();
+                        ui.add_space(10.0);
+                        
+                        // Contenu de l'onglet actif
+                        match self.current_calc_step {
+                            crate::types::CalcStep::Tslope => {
+                                ui.heading("📐 Tslope - Pente Thermique");
+                                ui.label("Calcule la pente de température entre les mesures (fenêtres de 30 min)");
+                                ui.add_space(10.0);
+                                
+                                if ui.button("🔄 Calculer Tslope").clicked() {
+                                    self.calculate_tslope();
+                                }
+                                
+                                if let Some(ref df) = self.results.tslope {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "Tslope");
+                                }
+                            }
+                            crate::types::CalcStep::Baseline => {
+                                ui.heading("📏 Baseline - Ligne de Base");
+                                ui.label("Calcule la ligne de base thermique à partir du Tslope");
+                                ui.add_space(10.0);
+                                
+                                let enabled = self.results.tslope.is_some();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if ui.button("🔄 Calculer Baseline").clicked() {
+                                        self.calculate_baseline();
+                                    }
+                                });
+                                
+                                if !enabled {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord Tslope");
+                                }
+                                
+                                if let Some(ref df) = self.results.baseline {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "Baseline");
+                                }
+                            }
+                            crate::types::CalcStep::DeltaT => {
+                                ui.heading("🌡️ Delta-T - Différence Thermique");
+                                ui.label("Calcule la différence entre SF et Baseline");
+                                ui.add_space(10.0);
+                                
+                                let enabled = self.results.baseline.is_some();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if ui.button("🔄 Calculer Delta-T").clicked() {
+                                        self.calculate_delta_t();
+                                    }
+                                });
+                                
+                                if !enabled {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord Baseline");
+                                }
+                                
+                                if let Some(ref df) = self.results.delta_t {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "Delta-T");
+                                }
+                            }
+                            crate::types::CalcStep::T600 => {
+                                ui.heading("⏰ T600 - Extraction 30 Minutes");
+                                ui.label("Filtre les mesures toutes les 30 minutes (0min et 30min)");
+                                ui.add_space(10.0);
+                                
+                                let enabled = self.results.delta_t.is_some();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if ui.button("🔄 Calculer T600").clicked() {
+                                        self.calculate_t600();
+                                    }
+                                });
+                                
+                                if !enabled {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord Delta-T");
+                                }
+                                
+                                if let Some(ref df) = self.results.t600 {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "T600");
+                                }
+                            }
+                            crate::types::CalcStep::Tm => {
+                                ui.heading("🌙 Tm - Température Maximale Nocturne");
+                                ui.label("Calcule la température maximale entre 20h et 8h");
+                                ui.add_space(10.0);
+                                
+                                // Sélecteur de méthode
+                                ui.horizontal(|ui| {
+                                    ui.label("Méthode:");
+                                    egui::ComboBox::from_id_source("tm_method")
+                                        .selected_text(match self.sap_flow_params.tm_method {
+                                            crate::types::TmMethod::Default { .. } => "Default",
+                                            crate::types::TmMethod::MovingWindow { .. } => "Fenêtre glissante",
+                                            crate::types::TmMethod::Predawn { .. } => "Pré-aube",
+                                            crate::types::TmMethod::DoubleRegression { .. } => "Double régression",
+                                            crate::types::TmMethod::VpdPar { .. } => "VPD/PAR",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.sap_flow_params.tm_method, 
+                                                crate::types::TmMethod::Default { nb_max_points: 3 }, "Default");
+                                            ui.selectable_value(&mut self.sap_flow_params.tm_method, 
+                                                crate::types::TmMethod::MovingWindow { window_hours: 12 }, "Fenêtre glissante");
+                                            ui.selectable_value(&mut self.sap_flow_params.tm_method, 
+                                                crate::types::TmMethod::Predawn { start_hour: 4, end_hour: 8 }, "Pré-aube");
+                                            ui.selectable_value(&mut self.sap_flow_params.tm_method, 
+                                                crate::types::TmMethod::DoubleRegression { min_points: 5 }, "Double régression");
+                                            ui.selectable_value(&mut self.sap_flow_params.tm_method, 
+                                                crate::types::TmMethod::VpdPar { vpd_threshold: 0.1, par_threshold: 5.0 }, "VPD/PAR");
+                                        });
+                                });
+                                
+                                // Paramètres
+                                ui.horizontal(|ui| {
+                                    match &mut self.sap_flow_params.tm_method {
+                                        crate::types::TmMethod::Default { nb_max_points } => {
+                                            ui.label("N max:");
+                                            ui.add(egui::DragValue::new(nb_max_points).speed(1).range(1..=10));
+                                        }
+                                        crate::types::TmMethod::MovingWindow { window_hours } => {
+                                            ui.label("Fenêtre (h):");
+                                            ui.add(egui::DragValue::new(window_hours).speed(1).range(1..=24));
+                                        }
+                                        crate::types::TmMethod::Predawn { start_hour, end_hour } => {
+                                            ui.label("Début:");
+                                            ui.add(egui::DragValue::new(start_hour).speed(1).range(0..=23));
+                                            ui.label("Fin:");
+                                            ui.add(egui::DragValue::new(end_hour).speed(1).range(0..=23));
+                                        }
+                                        crate::types::TmMethod::DoubleRegression { min_points } => {
+                                            ui.label("Min points:");
+                                            ui.add(egui::DragValue::new(min_points).speed(1).range(3..=20));
+                                        }
+                                        crate::types::TmMethod::VpdPar { vpd_threshold, par_threshold } => {
+                                            ui.label("VPD:");
+                                            ui.add(egui::DragValue::new(vpd_threshold).speed(0.01).range(0.0..=1.0));
+                                            ui.label("PAR:");
+                                            ui.add(egui::DragValue::new(par_threshold).speed(0.1).range(0.0..=100.0));
+                                        }
+                                    }
+                                });
+                                
+                                ui.add_space(10.0);
+                                
+                                let enabled = self.results.t600.is_some();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if ui.button("🔄 Calculer Tm").clicked() {
+                                        self.calculate_tm();
+                                    }
+                                });
+                                
+                                if !enabled {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord T600");
+                                }
+                                
+                                if let Some(ref df) = self.results.tm {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "Tm");
+                                }
+                            }
+                            crate::types::CalcStep::STm => {
+                                ui.heading("📈 sTm - Pente de Tm");
+                                ui.label("Calcule la pente de Tm entre jours consécutifs");
+                                ui.add_space(10.0);
+                                
+                                let enabled = self.results.tm.is_some();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if ui.button("🔄 Calculer sTm").clicked() {
+                                        self.calculate_stm();
+                                    }
+                                });
+                                
+                                if !enabled {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord Tm");
+                                }
+                                
+                                if let Some(ref df) = self.results.stm {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "sTm");
+                                }
+                            }
+                            crate::types::CalcStep::Tmi => {
+                                ui.heading("🔄 Tmi - Tm Interpolé");
+                                ui.label("Interpole Tm sur la journée (8h30-19h30)");
+                                ui.add_space(10.0);
+                                
+                                let enabled = self.results.tm.is_some() && self.results.stm.is_some();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if ui.button("🔄 Calculer Tmi").clicked() {
+                                        self.calculate_tmi();
+                                    }
+                                });
+                                
+                                if !enabled {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord Tm et sTm");
+                                }
+                                
+                                if let Some(ref df) = self.results.tmi {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "Tmi");
+                                }
+                            }
+                            crate::types::CalcStep::K => {
+                                ui.heading("📊 K - Ratio Thermique");
+                                ui.label("Calcule K = (Tmi - T600) / T600");
+                                ui.add_space(10.0);
+                                
+                                let enabled = self.results.tmi.is_some();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if ui.button("🔄 Calculer K").clicked() {
+                                        self.calculate_k();
+                                    }
+                                });
+                                
+                                if !enabled {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord Tmi");
+                                }
+                                
+                                if let Some(ref df) = self.results.k {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "K");
+                                }
+                            }
+                            crate::types::CalcStep::SapFlow => {
+                                ui.heading("🌊 Flux de Sève - Formule de Granier");
+                                ui.label("Calcule Js = α × K^β");
+                                ui.add_space(10.0);
+                                
+                                ui.horizontal(|ui| {
+                                    ui.label("α:");
+                                    ui.add(egui::DragValue::new(&mut self.sap_flow_params.alpha).speed(0.1).range(0.0..=50.0));
+                                    ui.label("β:");
+                                    ui.add(egui::DragValue::new(&mut self.sap_flow_params.beta).speed(0.01).range(0.0..=5.0));
+                                });
+                                
+                                ui.add_space(10.0);
+                                
+                                let enabled = self.results.k.is_some();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if ui.button("🔄 Calculer Flux de Sève").clicked() {
+                                        self.calculate_sap_flow();
+                                    }
+                                });
+                                
+                                if !enabled {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord K");
+                                }
+                                
+                                if let Some(ref df) = self.results.sap_flow {
+                                    ui.add_space(5.0);
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), format!("✓ Calculé ({} lignes)", df.height()));
+                                    ui.add_space(10.0);
+                                    self.show_dataframe_preview(ui, df, "SapFlow");
+                                }
+                            }
+                        }
+                        
+                        ui.add_space(20.0);
+                        ui.separator();
+                        
+                        // Bouton tout calculer
+                        if ui.button("⚡ Tout Calculer (1→9)").clicked() {
+                            self.calculate_tslope();
+                            self.calculate_baseline();
+                            self.calculate_delta_t();
+                            self.calculate_t600();
+                            self.calculate_tm();
+                            self.calculate_stm();
+                            self.calculate_tmi();
+                            self.calculate_k();
+                            self.calculate_sap_flow();
+                        }
+                    });
+                }

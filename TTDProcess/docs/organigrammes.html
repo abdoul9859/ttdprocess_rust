@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Organigrammes TTDProcess</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+    h1 { margin-bottom: 0.25rem; }
+    h2 { margin-top: 2rem; }
+    .mermaid { margin-top: 1rem; }
+  </style>
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true, theme: "default", securityLevel: "loose", flowchart: { htmlLabels: true } });
+  </script>
+</head>
+<body>
+  <h1>Organigrammes TTDProcess</h1>
+  <p>Diagrammes rendus avec Mermaid (CDN). Si rien ne s'affiche, vérifiez votre connexion réseau (le CDN est requis).</p>
+
+  <h2>Organigramme global (GUI)</h2>
+  <div class="mermaid">
+flowchart TD
+    A([Lancement]) --> B[run_gui.py]
+    B --> C[SapFlowApp (sapflow/gui.py)]
+
+    C --> D{Import de données}
+    D -->|Choix fichier Excel| E[DataLoadWorker (sapflow/data_loader.py)]
+    E --> F[read_excel + nettoyage]
+    F --> G{Vérification pattern 11-pas (timestamp_utils.py)}
+    G -->|Valide| H[Conserver DataFrame]
+    G -->|Invalide| I[Insertion lignes manquantes + interpolation]
+    H --> J[DataFrame prêt]
+    I --> J
+
+    C --> K{Calculs}
+    K --> L[TslopeCalculationWorker (tslope_worker.py)]
+    L --> M[calculate_tslope()/tslope_tc() (calculations.py)]
+    M --> N[Baseline (pattern) calculate_baseline()]
+    N --> O[Delta-T calculate_delta_t()]
+    O --> P[T600 (0/30 mn) create_t600_dataframe() (t600.py)]
+    P --> Q[Validation T600 is_t600_valid()]
+    Q -->|OK| R[Flux final calculate_do_sap_flow()]
+    Q -->|KO| S[Journal d'erreur/alerte]
+
+    K --> T[TmCalculationWorker (tm_workers.py)]
+    T --> U[tm_methods (Tm par défaut / variantes)]
+    U --> V[sTm, Tmi, k (calculations.py)]
+
+    C --> W[Agrégations (UI) (aggregations_tab.py)]
+    C --> X[Analyses avancées (advanced_analysis.py)]
+    C --> Y[Visualisation Plotly/Dash (visualization.py)]
+
+    R --> Z([Affichage/Export])
+    V --> Z
+    W --> Z
+    X --> Z
+    Y --> Z
+  </div>
+
+  <h2>Pipeline CLI (main.py)</h2>
+  <div class="mermaid">
+flowchart TD
+    A([Start]) --> B[process_sapflow_data(file)]
+    B --> C[read_excel]
+    C --> D{check_timestamp_pattern(file)}
+    D -->|Valide| E[Pas de correction]
+    D -->|Invalide| F[add_missing_dates_and_interpolate(..., pattern)]
+    E --> G[DataFrame df_corr]
+    F --> G
+
+    G --> H[calculate_tslope()]
+    H --> I[calculate_baseline(..., pattern)]
+    I --> J[calculate_delta_t()]
+    J --> K[create_t30_dataframe() / create_t600_dataframe()]
+    G --> L[calculate_tslope_tc()/baseline_tc()/delta_t_tc()] --> M[create_t30_dataframe()/create_t600_dataframe()]
+    G --> N[calculate_t600_flux() & calculate_t0_flux()]
+    N --> O[calculate_t600_minus_t0()]
+    K --> P{is_t600_valid()}
+    P -->|OK| Q[calculate_do_sap_flow(..., seuils, fenetres)]
+    P -->|KO| R[Message d'erreur]
+    Q --> S([DataFrame flux final])
+  </div>
+</body>
+</html>

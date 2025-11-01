@@ -1,0 +1,36 @@
+[package]
+name = "ttdprocess-rust"
+version = "0.1.0"
+edition = "2021"
+authors = ["TTDProcess Team"]
+description = "Application d'analyse de flux de sève en Rust"
+
+[dependencies]
+eframe = "0.28"
+egui = "0.28"
+egui_extras = { version = "0.28", features = ["all_loaders"] }
+egui_plot = "0.28"
+calamine = "0.25"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+polars = { version = "0.41", features = ["lazy", "temporal", "dtype-datetime", "parquet", "ipc", "csv"] }
+rfd = "0.14"
+anyhow = "1.0"
+thiserror = "1.0"
+rayon = "1.10"
+ndarray = "0.15"
+ndarray-stats = "0.5"
+linfa = "0.7"
+linfa-linear = "0.7"
+statrs = "0.17"
+rust_xlsxwriter = "0.70"
+uuid = { version = "1.10", features = ["v4", "serde"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
