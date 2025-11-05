@@ -38,9 +38,14 @@ pub fn calculate_tslope(data: &DataFrame) -> Result<DataFrame> {
         anyhow::bail!("Aucune colonne TC_ ou SF_ trouvée pour le calcul du Tslope");
     }
 
-    // Extraire les timestamps
+    // Extraire/normaliser les timestamps en Datetime(µs)
     let timestamp_col = data.column("TIMESTAMP")?;
-    let timestamps = timestamp_col.datetime()?;
+    let ts_series = match timestamp_col.dtype() {
+        DataType::Datetime(_, _) => timestamp_col.clone(),
+        DataType::Int64 => timestamp_col.cast(&DataType::Datetime(TimeUnit::Microseconds, None))?,
+        _ => anyhow::bail!("TIMESTAMP doit être Datetime ou Int64 (µs)"),
+    };
+    let timestamps = ts_series.datetime()?;
     
     // Convertir les timestamps en chrono DateTime pour manipulation
     let datetime_values: Vec<chrono::DateTime<chrono::Utc>> = timestamps
@@ -59,7 +64,7 @@ pub fn calculate_tslope(data: &DataFrame) -> Result<DataFrame> {
     }
     
     let mut result_data: Vec<Series> = Vec::new();
-    result_data.push(timestamp_col.clone());
+    result_data.push(ts_series.clone());
 
     // Calculer Tslope pour chaque colonne TC/SF
     for sf_col in &sf_cols {
@@ -150,9 +155,14 @@ pub fn calculate_baseline(
     }
 
     let mut result_data: Vec<Series> = Vec::new();
-    
-    // Ajouter la colonne TIMESTAMP
-    result_data.push(data.column("TIMESTAMP")?.clone());
+    // TIMESTAMP normalisé en Datetime(µs)
+    let ts_in = data.column("TIMESTAMP")?;
+    let ts_series = match ts_in.dtype() {
+        DataType::Datetime(_, _) => ts_in.clone(),
+        DataType::Int64 => ts_in.cast(&DataType::Datetime(TimeUnit::Microseconds, None))?,
+        _ => anyhow::bail!("TIMESTAMP doit être Datetime ou Int64 (µs)"),
+    };
+    result_data.push(ts_series.clone());
 
     // Calculer la baseline pour chaque colonne SF_
     for sf_col in &sf_cols {
@@ -217,9 +227,14 @@ pub fn calculate_baseline(
 /// Calcule Delta-T comme la différence entre SF et Baseline
 pub fn calculate_delta_t(data: &DataFrame, baseline_data: &DataFrame) -> Result<DataFrame> {
     let mut result_data: Vec<Series> = Vec::new();
-    
-    // Ajouter la colonne TIMESTAMP
-    result_data.push(data.column("TIMESTAMP")?.clone());
+    // TIMESTAMP normalisé en Datetime(µs)
+    let ts_in = data.column("TIMESTAMP")?;
+    let ts_series = match ts_in.dtype() {
+        DataType::Datetime(_, _) => ts_in.clone(),
+        DataType::Int64 => ts_in.cast(&DataType::Datetime(TimeUnit::Microseconds, None))?,
+        _ => anyhow::bail!("TIMESTAMP doit être Datetime ou Int64 (µs)"),
+    };
+    result_data.push(ts_series.clone());
 
     // Identifier les colonnes SF_
     let sf_cols: Vec<String> = data
@@ -433,6 +448,109 @@ pub fn calculate_tm(t600_data: &DataFrame, method: TmMethod) -> Result<DataFrame
     }
 }
 
+/// Calcule Tm via VPD/PAR: pour chaque nuit (20h-08h), on retient le maximum de T600
+/// uniquement aux timestamps où VPD <= vpd_threshold ET PAR <= par_threshold.
+pub fn calculate_tm_vpd_par(
+    t600_data: &DataFrame,
+    env: &DataFrame,
+    vpd_threshold: f64,
+    par_threshold: f64,
+) -> Result<DataFrame> {
+    // Vérifications colonnes
+    for df in [t600_data, env] {
+        if !df.get_column_names().contains(&"TIMESTAMP") {
+            anyhow::bail!("TIMESTAMP manquant");
+        }
+    }
+    for col in ["VPD", "PAR"] {
+        if !env.get_column_names().contains(&col) {
+            anyhow::bail!(format!("Colonne {} manquante dans VPD/PAR", col));
+        }
+    }
+
+    // Jointure sur TIMESTAMP pour aligner VPD/PAR sur les lignes T600 (pas de 30 min)
+    use polars::prelude::JoinArgs;
+    let joined = t600_data.join(env, ["TIMESTAMP"], ["TIMESTAMP"], JoinArgs::new(JoinType::Inner))?;
+
+    // Extraire timestamps en DateTime
+    let ts = joined.column("TIMESTAMP")?.datetime()?;
+    let datetimes: Vec<chrono::DateTime<chrono::Utc>> = ts
+        .into_iter()
+        .filter_map(|opt| opt.map(|t| {
+            let secs = t / 1_000_000; let nsecs = ((t % 1_000_000) * 1000) as u32;
+            chrono::DateTime::from_timestamp(secs, nsecs).unwrap_or_default()
+        }))
+        .collect();
+
+    // Masque VPD/PAR
+    let vpd = joined.column("VPD")?.f64()?;
+    let par = joined.column("PAR")?.f64()?;
+    let mut valid_row: Vec<bool> = vec![false; joined.height()];
+    for i in 0..joined.height() {
+        let vpd_ok = vpd.get(i).map(|v| v.is_finite() && v <= vpd_threshold).unwrap_or(false);
+        let par_ok = par.get(i).map(|v| v.is_finite() && v <= par_threshold).unwrap_or(false);
+        let hour = datetimes[i].hour();
+        // Nuit: >=20h ou <8h
+        let is_night = hour >= 20 || hour < 8;
+        valid_row[i] = vpd_ok && par_ok && is_night;
+    }
+
+    // Colonnes T600_ ciblées
+    let t600_cols: Vec<String> = joined.get_column_names()
+        .iter()
+        .filter(|c| c.starts_with("T600_"))
+        .map(|s| s.to_string())
+        .collect();
+    if t600_cols.is_empty() { anyhow::bail!("Aucune colonne T600_ trouvée"); }
+
+    // Grouper par nuit (clé = date de départ à 20h)
+    use std::collections::BTreeMap;
+    let mut nights: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, dt) in datetimes.iter().enumerate() {
+        let hour = dt.hour();
+        let night_key = if hour >= 20 { dt.date_naive().to_string() } else { (dt.date_naive() - chrono::Duration::days(1)).to_string() };
+        if hour >= 20 || hour < 8 { nights.entry(night_key).or_default().push(idx); }
+    }
+
+    // Calcul du max filtré par nuit
+    let mut out_timestamps: Vec<i64> = Vec::new();
+    let mut values_by_col: std::collections::HashMap<String, Vec<Option<f64>>> = std::collections::HashMap::new();
+    for c in &t600_cols { values_by_col.insert(c.clone(), Vec::new()); }
+
+    for (night_key, indices) in nights.iter() {
+        // Timestamp de sortie = 20h00 du jour night_key
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(night_key, "%Y-%m-%d") {
+            if let Some(dt) = date.and_hms_opt(20, 0, 0) {
+                let ts_out = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(dt, chrono::Utc).timestamp() * 1_000_000;
+                out_timestamps.push(ts_out);
+            }
+        }
+
+        for col in &t600_cols {
+            let series = joined.column(col)?.f64()?;
+            let mut max_val: Option<f64> = None;
+            for &i in indices {
+                if valid_row[i] {
+                    if let Some(v) = series.get(i) { if v.is_finite() { max_val = Some(max_val.map(|m| m.max(v)).unwrap_or(v)); } }
+                }
+            }
+            values_by_col.get_mut(col).unwrap().push(max_val);
+        }
+    }
+
+    // Construire DataFrame résultat: TIMESTAMP + Tm_
+    let mut out_series: Vec<Series> = Vec::new();
+    let ts_series = Series::new("TIMESTAMP", out_timestamps)
+        .cast(&DataType::Datetime(TimeUnit::Microseconds, None))?;
+    out_series.push(ts_series);
+    for col in &t600_cols {
+        let tm_name = format!("Tm_{}", &col[5..]);
+        let vals = values_by_col.remove(col).unwrap();
+        out_series.push(Series::new(&tm_name, vals));
+    }
+    DataFrame::new(out_series).context("Erreur lors de la création du DataFrame Tm (VPD/PAR)")
+}
+
 /// Méthode par défaut: moyenne des N maximums entre 20h et 8h pour chaque nuit
 fn calculate_tm_default(t600_data: &DataFrame, nb_max_points: usize) -> Result<DataFrame> {
     let timestamp_col = t600_data.column("TIMESTAMP")?;
@@ -502,8 +620,11 @@ fn calculate_tm_default(t600_data: &DataFrame, nb_max_points: usize) -> Result<D
                 if !top_values.is_empty() {
                     let tm = top_values.iter().sum::<f64>() / top_values.len() as f64;
                     result_values.get_mut(col).unwrap().push(Some(tm));
+                    continue;
                 }
             }
+            // Pas de valeur exploitable cette nuit pour cette colonne -> None pour garder les longueurs alignées
+            result_values.get_mut(col).unwrap().push(None);
         }
         
         // Créer timestamp pour la nuit (20h00 du jour)

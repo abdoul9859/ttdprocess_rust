@@ -1,0 +1,62 @@
+{
+  "id": "f52ca877-1a60-4b24-aedf-cb1de06e03ea",
+  "name": "1",
+  "description": "",
+  "created_at": "2025-11-04T17:39:31.485762500Z",
+  "data_source": "FS_arbre1a_2020_03_FD1_T30.xlsx",
+  "cleaning_applied": false,
+  "cleaning_method": null,
+  "cleaned_columns": [],
+  "tm_method": {
+    "Default": {
+      "nb_max_points": 3
+    }
+  },
+  "sap_flow_params": {
+    "sap_flow_constant": 12.95,
+    "dt_max_method": "pd",
+    "vpd_threshold": 0.1,
+    "solar_threshold": 5.0,
+    "max_days": 7,
+    "zero_start": 60,
+    "zero_end": 480,
+    "tm_method": {
+      "Default": {
+        "nb_max_points": 3
+      }
+    },
+    "alpha": 12.95,
+    "beta": 1.231
+  },
+  "results_summary": {
+    "tslope_cols": 38,
+    "baseline_cols": 22,
+    "tm_cols": 22,
+    "k_cols": 22,
+    "sap_flow_cols": 22,
+    "total_rows": 15222,
+    "mean_sap_flow": 175393825034811.2,
+    "total_sap_flow": 4.895014883885797e18,
+    "date_range": [
+      "2020-02-12",
+      "2020-03-12"
+    ],
+    "aggregations": {
+      "global_mean": 164064046249021.22,
+      "global_median": 0.04832905486151399,
+      "global_std": 2831468708442693.0,
+      "global_min": 0.0,
+      "global_max": 9.160046148075216e16,
+      "daily_mean": 155750700938181.66,
+      "daily_total": 7476033645032719.0,
+      "weekly_mean": 133500600804155.53,
+      "weekly_total": 4.485620187019626e16,
+      "monthly_mean": 77875350469090.64,
+      "monthly_total": 1.1214050467549051e17,
+      "num_days": 30,
+      "num_weeks": 5,
+      "num_months": 2
+    }
+  },
+  "sap_flow_path": "scenarios/f52ca877-1a60-4b24-aedf-cb1de06e03ea_sap_flow.csv"
+}

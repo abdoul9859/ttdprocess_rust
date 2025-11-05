@@ -12,12 +12,33 @@ pub fn check_timestamp_pattern(
         anyhow::bail!("La colonne TIMESTAMP est requise");
     }
 
+    // Valider le pattern
+    if pattern.is_empty() {
+        anyhow::bail!("Le pattern est vide");
+    }
+    if pattern.iter().any(|&p| p <= 0) {
+        anyhow::bail!("Le pattern doit contenir uniquement des pas strictement positifs (secondes)");
+    }
+
     let timestamp_col = data.column("TIMESTAMP")?;
-    let timestamps = timestamp_col.datetime()?;
-    
+    // Accepter Datetime ou Int64 (microsecondes)
+    let ts_vals: Vec<i64> = match timestamp_col.dtype() {
+        DataType::Datetime(_, _) => timestamp_col
+            .datetime()?
+            .into_iter()
+            .flatten()
+            .collect(),
+        DataType::Int64 => timestamp_col
+            .i64()?
+            .into_iter()
+            .flatten()
+            .collect(),
+        _ => anyhow::bail!("Type de TIMESTAMP non supporté: {:?}", timestamp_col.dtype()),
+    };
+
     let mut errors = Vec::new();
     let mut anomalies_count = 0;
-    let total_rows = data.height();
+    let total_rows = ts_vals.len();
     
     if total_rows < 2 {
         return Ok(TimestampValidation {
@@ -29,27 +50,24 @@ pub fn check_timestamp_pattern(
     }
 
     let mut pattern_pos = 0;
-    
     for i in 0..total_rows - 1 {
-        if let (Some(current), Some(next)) = (timestamps.get(i), timestamps.get(i + 1)) {
-            let expected_diff = pattern[pattern_pos];
-            let actual_diff = (next - current) / 1_000_000; // Convertir en secondes
-            
-            // Tolérance de ±5 secondes
-            if (actual_diff - expected_diff).abs() > 5 {
-                anomalies_count += 1;
-                if errors.len() < 10 {
-                    errors.push(format!(
-                        "Ligne {}: écart attendu {}s, trouvé {}s",
-                        i + 1,
-                        expected_diff,
-                        actual_diff
-                    ));
-                }
+        let current = ts_vals[i];
+        let next = ts_vals[i + 1];
+        let expected_diff = pattern[pattern_pos];
+        let actual_diff = (next - current) / 1_000_000; // Convertir en secondes
+        // Tolérance de ±5 secondes
+        if (actual_diff - expected_diff).abs() > 5 {
+            anomalies_count += 1;
+            if errors.len() < 10 {
+                errors.push(format!(
+                    "Ligne {}: écart attendu {}s, trouvé {}s",
+                    i + 1,
+                    expected_diff,
+                    actual_diff
+                ));
             }
-            
-            pattern_pos = (pattern_pos + 1) % pattern.len();
         }
+        pattern_pos = (pattern_pos + 1) % pattern.len();
     }
 
     let is_valid = anomalies_count == 0;
@@ -75,32 +93,63 @@ pub fn add_missing_dates_and_interpolate(
         anyhow::bail!("La colonne TIMESTAMP est requise");
     }
 
+    // Valider le pattern
+    if pattern.is_empty() {
+        anyhow::bail!("Le pattern est vide");
+    }
+    if pattern.iter().any(|&p| p <= 0) {
+        anyhow::bail!("Le pattern doit contenir uniquement des pas strictement positifs (secondes)");
+    }
+
     let timestamp_col = data.column("TIMESTAMP")?;
-    let timestamps = timestamp_col.datetime()?;
-    
-    if data.height() < 2 {
+    // Accepter Datetime ou Int64 (microsecondes)
+    let ts_vals: Vec<i64> = match timestamp_col.dtype() {
+        DataType::Datetime(_, _) => timestamp_col
+            .datetime()?
+            .into_iter()
+            .flatten()
+            .collect(),
+        DataType::Int64 => timestamp_col
+            .i64()?
+            .into_iter()
+            .flatten()
+            .collect(),
+        _ => anyhow::bail!("Type de TIMESTAMP non supporté: {:?}", timestamp_col.dtype()),
+    };
+
+    if ts_vals.len() < 2 {
         return Ok(data.clone());
     }
 
     // Construire une liste de tous les timestamps attendus
-    let mut expected_timestamps = Vec::new();
-    let mut current_time = timestamps.get(0).context("Impossible de lire le premier timestamp")?;
+    let mut expected_timestamps: Vec<i64> = Vec::new();
+    let mut current_time = *ts_vals.first().context("Impossible de lire le premier timestamp")?;
+    let last_timestamp = *ts_vals.last().context("Impossible de lire le dernier timestamp")?;
+    if last_timestamp <= current_time { return Ok(data.clone()); }
     expected_timestamps.push(current_time);
-    
+
     let mut pattern_pos = 0;
-    let last_timestamp = timestamps.get(data.height() - 1)
-        .context("Impossible de lire le dernier timestamp")?;
-    
+    let max_points: usize = 2_000_000; // garde-fou contre expansions énormes
     while current_time < last_timestamp {
         let step = pattern[pattern_pos];
-        current_time += step * 1_000_000; // Convertir en microsecondes
+        // step > 0 garanti par validation
+        current_time = current_time.saturating_add(step.saturating_mul(1_000_000));
         expected_timestamps.push(current_time);
+        if expected_timestamps.len() > max_points {
+            anyhow::bail!("Le pattern génère trop de points (> {})", max_points);
+        }
         pattern_pos = (pattern_pos + 1) % pattern.len();
     }
 
-    // Créer un nouveau DataFrame avec tous les timestamps attendus
-    let expected_ts_series = Series::new("TIMESTAMP", expected_timestamps.clone());
+    // Créer un nouveau DataFrame avec tous les timestamps attendus (en Datetime µs)
+    let expected_ts_series = Series::new("TIMESTAMP", expected_timestamps.clone())
+        .cast(&DataType::Datetime(TimeUnit::Microseconds, None))?;
     let mut new_df = DataFrame::new(vec![expected_ts_series])?;
+
+    // Chunked des timestamps originaux pour interpolation (polars 0.41)
+    let ts_series = Series::new("ts", ts_vals.clone())
+        .cast(&DataType::Datetime(TimeUnit::Microseconds, None))?;
+    let ts_chunked = ts_series.datetime()?;
 
     // Pour chaque colonne (sauf TIMESTAMP), interpoler les valeurs
     for col_name in data.get_column_names() {
@@ -109,18 +158,22 @@ pub fn add_missing_dates_and_interpolate(
         }
 
         let col = data.column(col_name)?;
-        
-        // Si la colonne est numérique, interpoler
+
         if col.dtype().is_numeric() {
+            // Convertir en f64 avant interpolation (gère Int64, etc.)
+            let cf = if col.dtype() == &DataType::Float64 {
+                col.clone()
+            } else {
+                col.cast(&DataType::Float64)?
+            };
             let interpolated = interpolate_column(
-                &timestamps,
-                &col.f64()?.clone(),
+                ts_chunked,
+                &cf.f64()?.clone(),
                 &expected_timestamps,
             )?;
-            
             new_df.with_column(Series::new(col_name, interpolated))?;
         } else {
-            // Pour les colonnes non numériques, remplir avec None
+            // Colonnes non numériques: remplir avec None
             let nulls = vec![None::<f64>; expected_timestamps.len()];
             new_df.with_column(Series::new(col_name, nulls))?;
         }
@@ -130,7 +183,7 @@ pub fn add_missing_dates_and_interpolate(
 }
 
 /// Interpole linéairement les valeurs pour les timestamps manquants
-fn interpolate_column(
+pub(crate) fn interpolate_column(
     original_timestamps: &DatetimeChunked,
     original_values: &Float64Chunked,
     target_timestamps: &[i64],

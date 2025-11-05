@@ -9,6 +9,7 @@ pub fn load_excel_file(
     sheet_name: Option<&str>,
     header_row: usize,
     skip_before: usize,
+    skip_between: usize,
     skip_after: usize,
 ) -> Result<DataFrame> {
     let path = Path::new(file_path);
@@ -62,9 +63,12 @@ pub fn load_excel_file(
             .map(|cell| cell_to_string(cell))
             .collect();
 
-        if row_idx == skip_before + header_row {
+        let header_idx = skip_before + header_row;
+        let start_data_idx = header_idx + 1 + skip_between;
+
+        if row_idx == header_idx {
             header = row_data;
-        } else if row_idx > skip_before + header_row {
+        } else if row_idx >= start_data_idx {
             rows.push(row_data);
         }
     }

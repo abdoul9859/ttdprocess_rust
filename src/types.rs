@@ -63,6 +63,7 @@ pub struct ImportOptions {
     pub sheet_name: Option<String>,
     pub header_row: usize,
     pub skip_before: usize,
+    pub skip_between: usize,
     pub skip_after: usize,
     #[allow(dead_code)]
     pub date_format: String,
@@ -75,6 +76,7 @@ impl Default for ImportOptions {
             sheet_name: None,
             header_row: 0,
             skip_before: 0,
+            skip_between: 0,
             skip_after: 0,
             date_format: "%Y-%m-%d %H:%M:%S".to_string(),
         }
@@ -211,6 +213,7 @@ pub enum AppTab {
     #[allow(dead_code)]
     AdvancedOutputs,
     Journal,
+    Documentation,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -261,9 +264,6 @@ pub enum CleaningMethod {
     LinearInterpolation,
     SplineInterpolation,
     ForwardFill,
-    // Méthodes classiques - Lissage
-    MovingAverage,
-    SavitzkyGolay,
     // Méthodes IA
     IsolationForest,
     LSTM,
@@ -290,6 +290,9 @@ pub struct Scenario {
     
     // Résultats sauvegardés (sérialisés en JSON)
     pub results_summary: ScenarioResultsSummary,
+
+    // Chemin CSV des séries sap_flow sauvegardées (pour visualisation multi-scénarios)
+    pub sap_flow_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +367,7 @@ impl Scenario {
             tm_method: TmMethod::Default { nb_max_points: 5 },
             sap_flow_params: SapFlowParams::default(),
             results_summary: ScenarioResultsSummary::default(),
+            sap_flow_path: None,
         }
     }
 }

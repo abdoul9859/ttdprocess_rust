@@ -6,6 +6,8 @@ use std::fs;
 use std::thread;
 use std::collections::HashMap;
 use chrono::{Utc, TimeZone, Datelike};
+use std::time::{Duration, Instant};
+use rand::prelude::*;
 
 use crate::types::*;
 use crate::data_loader;
@@ -13,12 +15,26 @@ use crate::calculations;
 use crate::timestamp_utils;
 use crate::visualization::DataVisualizer;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ExportFormat {
+    Csv,
+    Excel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AggChartType {
+    Line,
+    Bar,
+    Points,
+}
+
 // Événements asynchrones remontés des threads de travail vers l'UI
 enum AsyncEvent {
     PreviewLoaded(Vec<Vec<String>>),
-    DataLoaded(DataFrame, Vec<String>),
+    DataLoadedAt(String, DataFrame, Vec<String>),
     Error(String),
     Log(LogLevel, String),
+    ProgressPct(f32, String),
     TslopeDone(DataFrame),
     BaselineDone(DataFrame),
     DeltaTDone(DataFrame),
@@ -28,6 +44,7 @@ enum AsyncEvent {
     TmiDone(DataFrame),
     KDone(DataFrame),
     SapFlowDone(DataFrame),
+    AllCalculationsDone(crate::types::CalculationResults),
 }
 
 pub struct TTDProcessApp {
@@ -47,17 +64,24 @@ pub struct TTDProcessApp {
     selected_columns: Vec<bool>,
     #[allow(dead_code)]
     agg_period: AggregationPeriod,
-    #[allow(dead_code)]
     agg_operation: AggregationOperation,
     #[allow(dead_code)]
     pattern_input: String,
     is_loading: bool,
+    has_background_task: bool,
     progress_message: String,
+    progress_percent: f32,
+    task_start: Option<Instant>,
+    last_task_duration: Option<Duration>,
+    // Données environnementales VPD/PAR (pas de 30 minutes)
+    env_vpd_par: Option<DataFrame>,
+    env_file_path: String,
     // Nouveaux champs pour la prévisualisation
     preview_rows: Vec<Vec<String>>,
     preview_header_row: Option<usize>,
     preview_first_data_row: Option<usize>,
     show_preview: bool,
+    import_stage: String,
     // Quel résultat afficher dans l'onglet Calculs
     selected_result_view: String,
     // Onglet de calcul actif
@@ -66,6 +90,8 @@ pub struct TTDProcessApp {
     selected_viz_source: Option<DataFrame>,
     // Nettoyage de données
     cleaning_columns: Vec<bool>,
+    cleaning_search: String,
+    cleaning_show_selected_only: bool,
     cleaning_method: CleaningMethod,
     cleaned_data: Option<DataFrame>,
     // Système de scénarios
@@ -82,23 +108,175 @@ pub struct TTDProcessApp {
     agg_custom_hours: i64,
     agg_use_custom: bool,
     agg_result: Option<DataFrame>,
-    // Séries à tracer dans la visualisation d'agrégation (vide par défaut => ne rien afficher)
-    agg_plot_columns: Vec<String>,
+    // Série à tracer dans la visualisation d'agrégation
+    agg_plot_column: String,
+    // Type de graphe pour l'agrégation
+    agg_chart_type: AggChartType,
     // Communication asynchrone
     data_sender: Sender<AsyncEvent>,
     data_receiver: Receiver<AsyncEvent>,
+    // Comparaison multi-scénarios
+    include_current_in_compare: bool,
+    scenario_series_cache: HashMap<String, DataFrame>,
+    // Panneau de droite: sélection de colonnes par scénario
+    scenario_selected_cols: HashMap<usize, Vec<String>>,
+    compare_combined_df: Option<DataFrame>,
+    compare_dirty: bool,
+    // Export
+    export_format: ExportFormat,
+    export_selection: String,
 }
 
 impl TTDProcessApp {
+    fn export_dataframe_to_csv(df: &DataFrame, path: &str) -> anyhow::Result<()> {
+        use std::fs::File;
+        let mut file = File::create(path)?;
+        let mut dfc = df.clone();
+        polars::prelude::CsvWriter::new(&mut file)
+            .include_header(true)
+            .finish(&mut dfc)?;
+        Ok(())
+    }
+
+    fn export_dataframe_to_xlsx(df: &DataFrame, path: &str) -> anyhow::Result<()> {
+        use rust_xlsxwriter::{Workbook, Format, FormatBorder, ExcelDateTime};
+        let mut workbook = Workbook::new();
+        // Formats (builder methods consume self; chain them)
+        let date_fmt = Format::new()
+            .set_num_format("yyyy-mm-dd hh:mm:ss")
+            .set_border(FormatBorder::Thin);
+        let header_fmt = Format::new()
+            .set_bold()
+            .set_border(FormatBorder::Thin);
+        let num_fmt = Format::new()
+            .set_num_format("0.############")
+            .set_border(FormatBorder::Thin);
+
+        {
+            let worksheet = workbook.add_worksheet();
+            let cols = df.get_column_names();
+            // Headers
+            for (c, name) in cols.iter().enumerate() {
+                worksheet.write_string_with_format(0u32, c as u16, *name, &header_fmt)?;
+            }
+            let height = df.height();
+            // Determine types per column once
+            let mut is_datetime: Vec<bool> = Vec::with_capacity(cols.len());
+            let mut is_f64: Vec<bool> = Vec::with_capacity(cols.len());
+            let mut is_i64: Vec<bool> = Vec::with_capacity(cols.len());
+            for col_name in &cols {
+                if let Ok(s) = df.column(col_name) {
+                    is_datetime.push(matches!(s.dtype(), DataType::Datetime(_, _)));
+                    is_f64.push(matches!(s.dtype(), DataType::Float64));
+                    is_i64.push(matches!(s.dtype(), DataType::Int64));
+                } else {
+                    is_datetime.push(false);
+                    is_f64.push(false);
+                    is_i64.push(false);
+                }
+            }
+            for r in 0..height {
+                for (c, col_name) in cols.iter().enumerate() {
+                    if let Ok(series) = df.column(col_name) {
+                        // Datetime (assume microseconds since epoch)
+                        if is_datetime[c] {
+                            if let Ok(ts_col) = series.datetime() {
+                                if let Some(ts) = ts_col.get(r) { // i64 microseconds
+                                    // Convert to ExcelDateTime through chrono (avoid deprecated API)
+                                    let secs = ts / 1_000_000;
+                                    let nanos = ((ts % 1_000_000) as u32) * 1000; // micros -> nanos
+                                    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos)
+                                        .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap());
+                                    let s = dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+                                    let edt = ExcelDateTime::parse_from_str(&s)?;
+                                    worksheet.write_datetime_with_format((r + 1) as u32, c as u16, &edt, &date_fmt)?;
+                                    continue;
+                                }
+                            }
+                            // Fallback empty
+                            worksheet.write_string((r + 1) as u32, c as u16, "")?;
+                        } else if is_f64[c] {
+                            if let Ok(col) = series.f64() {
+                                if let Some(v) = col.get(r) {
+                                    worksheet.write_number_with_format((r + 1) as u32, c as u16, v, &num_fmt)?;
+                                } else {
+                                    worksheet.write_string((r + 1) as u32, c as u16, "")?;
+                                }
+                            }
+                        } else if is_i64[c] {
+                            if let Ok(col) = series.i64() {
+                                if let Some(v) = col.get(r) {
+                                    worksheet.write_number_with_format((r + 1) as u32, c as u16, v as f64, &num_fmt)?;
+                                } else {
+                                    worksheet.write_string((r + 1) as u32, c as u16, "")?;
+                                }
+                            }
+                        } else {
+                            // Other types as string
+                            let s = series.get(r).map(|v| v.to_string()).unwrap_or_else(|_| "".to_string());
+                            worksheet.write_string((r + 1) as u32, c as u16, s)?;
+                        }
+                    }
+                }
+            }
+        }
+        workbook.save(path)?;
+        Ok(())
+    }
+
+    fn available_export_items(&self) -> Vec<(String, &DataFrame)> {
+        let mut items: Vec<(String, &DataFrame)> = Vec::new();
+        if let Some(ref df) = self.data { items.push(("Données brutes".to_string(), df)); }
+        if let Some(ref df) = self.cleaned_data { items.push(("Données nettoyées".to_string(), df)); }
+        if let Some(ref df) = self.results.tslope { items.push(("Tslope".to_string(), df)); }
+        if let Some(ref df) = self.results.baseline { items.push(("Baseline".to_string(), df)); }
+        if let Some(ref df) = self.results.delta_t { items.push(("Delta-T".to_string(), df)); }
+        if let Some(ref df) = self.results.t600 { items.push(("T600".to_string(), df)); }
+        if let Some(ref df) = self.results.tm { items.push(("Tm".to_string(), df)); }
+        if let Some(ref df) = self.results.stm { items.push(("sTm".to_string(), df)); }
+        if let Some(ref df) = self.results.tmi { items.push(("Tmi".to_string(), df)); }
+        if let Some(ref df) = self.results.k { items.push(("K".to_string(), df)); }
+        if let Some(ref df) = self.results.sap_flow { items.push(("Flux".to_string(), df)); }
+        if let Some(ref df) = self.agg_result { items.push(("Agrégation".to_string(), df)); }
+        if let Some(ref df) = self.selected_viz_source { items.push(("Source Visualisation".to_string(), df)); }
+        if let Some(ref df) = self.compare_combined_df { items.push(("Comparaison Scénarios".to_string(), df)); }
+        items
+    }
+
+    fn export_selected(&mut self) {
+        let items = self.available_export_items();
+        let (label, df) = if let Some((l, d)) = items.iter().find(|(l, _)| l == &self.export_selection) {
+            (l.clone(), *d)
+        } else if let Some((l, d)) = items.first() {
+            (l.clone(), *d)
+        } else {
+            self.add_log(LogLevel::Warning, "Aucune donnée à exporter".to_string());
+            return;
+        };
+        let ext = match self.export_format { ExportFormat::Csv => "csv", ExportFormat::Excel => "xlsx" };
+        let default_name = format!("{}_{}.{}", label.replace(' ', "_"), chrono::Local::now().format("%Y%m%d_%H%M%S"), ext);
+        if let Some(path) = rfd::FileDialog::new().set_file_name(&default_name).add_filter("Fichiers", &[ext]).save_file() {
+            let path_str = path.display().to_string();
+            let res = match self.export_format {
+                ExportFormat::Csv => Self::export_dataframe_to_csv(df, &path_str),
+                ExportFormat::Excel => Self::export_dataframe_to_xlsx(df, &path_str),
+            };
+            match res {
+                Ok(_) => self.add_log(LogLevel::Success, format!("Exporté: {}", path_str)),
+                Err(e) => self.add_log(LogLevel::Error, format!("Erreur export: {}", e)),
+            }
+        }
+    }
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config = ProjectConfig::default();
         let pattern_str = config.pattern.iter()
             .map(|x| x.to_string())
             .collect::<Vec<_>>()
-            .join(",");
+            .join(", ");
         
         // Installer des polices étendues (Windows) pour mieux rendre emojis et exposants
         Self::install_system_fonts(&cc.egui_ctx);
+        Self::apply_theme(&cc.egui_ctx);
 
         // Canal pour chargements/traitements asynchrones
         let (data_sender, data_receiver) = mpsc::channel::<AsyncEvent>();
@@ -121,15 +299,24 @@ impl TTDProcessApp {
             agg_operation: AggregationOperation::Mean,
             pattern_input: pattern_str,
             is_loading: false,
+            has_background_task: false,
             progress_message: String::new(),
+            progress_percent: 0.0,
+            task_start: None,
+            last_task_duration: None,
+            env_vpd_par: None,
+            env_file_path: String::new(),
             preview_rows: Vec::new(),
             preview_header_row: None,
             preview_first_data_row: None,
             show_preview: false,
+            import_stage: "Brut".to_string(),
             selected_result_view: String::new(),
             current_calc_step: crate::types::CalcStep::Tslope,
             selected_viz_source: None,
             cleaning_columns: Vec::new(),
+            cleaning_search: String::new(),
+            cleaning_show_selected_only: false,
             cleaning_method: CleaningMethod::IQR,
             cleaned_data: None,
             scenarios: Vec::new(),
@@ -142,9 +329,18 @@ impl TTDProcessApp {
             agg_custom_hours: 24,
             agg_use_custom: false,
             agg_result: None,
-            agg_plot_columns: Vec::new(),
+            agg_plot_column: "TOTAL".to_string(),
+            agg_chart_type: AggChartType::Line,
             data_sender,
             data_receiver,
+            include_current_in_compare: true,
+            scenario_series_cache: HashMap::new(),
+            scenario_selected_cols: HashMap::new(),
+            compare_combined_df: None,
+            compare_dirty: false,
+            // Export
+            export_format: ExportFormat::Csv,
+            export_selection: String::new(),
         };
         
         // Message de bienvenue
@@ -153,6 +349,8 @@ impl TTDProcessApp {
         
         // Charger les scénarios sauvegardés
         app.load_scenarios_from_disk();
+        // Export par défaut
+        app.export_selection = "Données brutes".to_string();
         
         app
     }
@@ -187,12 +385,43 @@ impl TTDProcessApp {
         ctx.set_fonts(fonts);
     }
 
-    /// Calcule les cumuls de flux (intégration du débit horaire) par période prédéfinie
-    /// ou par fenêtre personnalisée en heures.
-    fn compute_cumulative(
+    fn apply_theme(ctx: &egui::Context) {
+        let mut style = (*ctx.style()).clone();
+        style.visuals = egui::Visuals::dark();
+        // Rounding
+        style.visuals.window_rounding = egui::Rounding::same(8.0);
+        style.visuals.menu_rounding = egui::Rounding::same(8.0);
+        style.visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+        style.visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+        style.visuals.widgets.active.rounding = egui::Rounding::same(6.0);
+        // Colors
+        let bg_panel = egui::Color32::from_rgb(28, 30, 34);
+        let bg_window = egui::Color32::from_rgb(34, 36, 42);
+        let accent = egui::Color32::from_rgb(0, 184, 148);
+        style.visuals.panel_fill = bg_panel;
+        style.visuals.window_fill = bg_window;
+        style.visuals.selection.bg_fill = accent;
+        style.visuals.selection.stroke = egui::Stroke { width: 1.0, color: egui::Color32::WHITE };
+        style.visuals.hyperlink_color = accent;
+        // Make text readable on selected/active backgrounds
+        style.visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
+        style.visuals.widgets.hovered.fg_stroke.color = egui::Color32::WHITE;
+        // Spacing
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        style.spacing.window_margin = egui::Margin::symmetric(12.0, 12.0);
+        style.spacing.menu_margin = egui::Margin::symmetric(8.0, 6.0);
+        style.spacing.indent = 14.0;
+        ctx.set_style(style);
+    }
+
+    /// Calcule des agrégations (somme, moyenne, etc.) des flux selon une période prédéfinie
+    /// ou une fenêtre personnalisée en heures.
+    fn compute_aggregation(
         sap_flow: &DataFrame,
         period: Option<crate::types::AggregationPeriod>,
         custom_hours: i64,
+        operation: crate::types::AggregationOperation,
     ) -> Result<DataFrame> {
         // Vérifications de base
         if !sap_flow.get_column_names().contains(&"TIMESTAMP") {
@@ -214,10 +443,20 @@ impl TTDProcessApp {
         // Extraire timestamps et calculer delta_heure entre lignes successives
         let ts_col = sap_flow.column("TIMESTAMP")?;
         let ts = ts_col.datetime()?;
+        
         let mut dth: Vec<f64> = vec![0.0; sap_flow.height()];
         for i in 0..sap_flow.height().saturating_sub(1) {
             if let (Some(a), Some(b)) = (ts.get(i), ts.get(i + 1)) {
-                let dh = (b - a) as f64 / 1_000_000.0 / 3600.0; // micros -> heures
+                // Polars datetime peut être en nanos (10^-9 s) ou micros (10^-6 s)
+                // Vérifier l'ordre de grandeur: si > 10^9, c'est en nanos
+                let delta_raw = b - a;
+                let dh = if delta_raw > 1_000_000_000 {
+                    // Nanos → heures
+                    delta_raw as f64 / 1_000_000_000.0 / 3600.0
+                } else {
+                    // Micros → heures
+                    delta_raw as f64 / 1_000_000.0 / 3600.0
+                };
                 dth[i] = if dh.is_finite() && dh > 0.0 { dh } else { 0.0 };
             }
         }
@@ -251,17 +490,38 @@ impl TTDProcessApp {
             keys.push(key);
         }
 
-        // Accumuler: somme (valeur_horaire * delta_heure) par clé et par colonne
-        let mut groups: HashMap<String, HashMap<String, f64>> = HashMap::new();
+        // Accumuler statistiques par clé et par colonne
+        #[derive(Clone, Copy, Debug)]
+        struct AggStats {
+            sum: f64,
+            count: usize,
+            min: f64,
+            max: f64,
+        }
+
+        let mut groups: HashMap<String, HashMap<String, AggStats>> = HashMap::new();
         for (row_idx, key) in keys.iter().enumerate() {
             let entry = groups.entry(key.clone()).or_insert_with(HashMap::new);
-            let dt_h = dth[row_idx];
-            if dt_h <= 0.0 { continue; }
             for col in &value_cols {
                 if let Ok(series) = sap_flow.column(col) {
                     if let Ok(vals) = series.f64() {
                         if let Some(v) = vals.get(row_idx) {
-                            *entry.entry(col.clone()).or_insert(0.0) += v * dt_h;
+                            if v.is_finite() {
+                                let stats = entry.entry(col.clone()).or_insert(AggStats {
+                                    sum: 0.0,
+                                    count: 0,
+                                    min: f64::INFINITY,
+                                    max: f64::NEG_INFINITY,
+                                });
+                                stats.sum += v;
+                                stats.count += 1;
+                                if v < stats.min {
+                                    stats.min = v;
+                                }
+                                if v > stats.max {
+                                    stats.max = v;
+                                }
+                            }
                         }
                     }
                 }
@@ -278,12 +538,35 @@ impl TTDProcessApp {
         for col in &value_cols {
             let mut accum: Vec<f64> = Vec::with_capacity(unique_keys.len());
             for k in &unique_keys {
-                let v = groups
+                let value = groups
                     .get(k)
                     .and_then(|m| m.get(col))
-                    .cloned()
+                    .map(|stats| match operation {
+                        crate::types::AggregationOperation::Mean => {
+                            if stats.count > 0 {
+                                stats.sum / stats.count as f64
+                            } else {
+                                0.0
+                            }
+                        }
+                        crate::types::AggregationOperation::Sum => stats.sum,
+                        crate::types::AggregationOperation::Min => {
+                            if stats.count > 0 {
+                                stats.min
+                            } else {
+                                0.0
+                            }
+                        }
+                        crate::types::AggregationOperation::Max => {
+                            if stats.count > 0 {
+                                stats.max
+                            } else {
+                                0.0
+                            }
+                        }
+                    })
                     .unwrap_or(0.0);
-                accum.push(v);
+                accum.push(value);
             }
             out_cols.push(Series::new(col, accum));
         }
@@ -317,6 +600,67 @@ impl TTDProcessApp {
         self.add_log(LogLevel::Info, "Tous les résultats ont été réinitialisés".to_string());
     }
     
+    fn reset_from_step(&mut self, step: crate::types::CalcStep) {
+        match step {
+            crate::types::CalcStep::Tslope => {
+                self.results = CalculationResults::default();
+            }
+            crate::types::CalcStep::Baseline => {
+                self.results.baseline = None;
+                self.results.delta_t = None;
+                self.results.t600 = None;
+                self.results.tm = None;
+                self.results.stm = None;
+                self.results.tmi = None;
+                self.results.k = None;
+                self.results.sap_flow = None;
+            }
+            crate::types::CalcStep::DeltaT => {
+                self.results.delta_t = None;
+                self.results.t600 = None;
+                self.results.tm = None;
+                self.results.stm = None;
+                self.results.tmi = None;
+                self.results.k = None;
+                self.results.sap_flow = None;
+            }
+            crate::types::CalcStep::T600 => {
+                self.results.t600 = None;
+                self.results.tm = None;
+                self.results.stm = None;
+                self.results.tmi = None;
+                self.results.k = None;
+                self.results.sap_flow = None;
+            }
+            crate::types::CalcStep::Tm => {
+                self.results.tm = None;
+                self.results.stm = None;
+                self.results.tmi = None;
+                self.results.k = None;
+                self.results.sap_flow = None;
+            }
+            crate::types::CalcStep::STm => {
+                self.results.stm = None;
+                self.results.tmi = None;
+                self.results.k = None;
+                self.results.sap_flow = None;
+            }
+            crate::types::CalcStep::Tmi => {
+                self.results.tmi = None;
+                self.results.k = None;
+                self.results.sap_flow = None;
+            }
+            crate::types::CalcStep::K => {
+                self.results.k = None;
+                self.results.sap_flow = None;
+            }
+            crate::types::CalcStep::SapFlow => {
+                self.results.sap_flow = None;
+            }
+        }
+        self.add_log(LogLevel::Info, format!("Résultats réinitialisés à partir de {:?}", step));
+    }
+    
     fn apply_cleaning(&mut self) {
         if let Some(data) = &self.data {
             // Cloner les données originales
@@ -339,7 +683,7 @@ impl TTDProcessApp {
                 return;
             }
             
-            // Appliquer la méthode de nettoyage (implémentation simple pour démonstration)
+            // Appliquer la méthode de nettoyage (implémentations classiques + IA légère)
             match self.cleaning_method {
                 CleaningMethod::IQR => {
                     // Implémentation simple IQR pour démonstration
@@ -380,6 +724,125 @@ impl TTDProcessApp {
                         }
                     }
                     self.add_log(LogLevel::Success, format!("IQR appliqué sur {} colonnes", cols_to_clean.len()));
+                }
+                CleaningMethod::IsolationForest => {
+                    // Implémentation légère type Isolation Forest (univariée)
+                    let trees = 100usize;
+                    for col_name in &cols_to_clean {
+                        if let Ok(col) = cleaned.column(col_name) {
+                            if let Ok(values) = col.f64() {
+                                let vals: Vec<Option<f64>> = values.into_iter().collect();
+                                let n = vals.len();
+                                let present: Vec<f64> = vals.iter().filter_map(|v| *v).collect();
+                                if present.len() < 8 { continue; }
+                                let mut rng = StdRng::from_entropy();
+                                let mut scores = vec![0.0f64; n];
+                                for _ in 0..trees {
+                                    // Tirer deux points pour définir un intervalle aléatoire
+                                    let ia = rng.gen_range(0..present.len());
+                                    let ib = rng.gen_range(0..present.len());
+                                    let a = present[ia];
+                                    let b = present[ib];
+                                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                    // Renforcer l'effet en réduisant parfois l'intervalle
+                                    let shrink = rng.gen::<f64>() * 0.3; // jusqu'à 30% de rétrécissement
+                                    let mid = (lo + hi) * 0.5;
+                                    let half = (hi - lo) * 0.5 * (1.0 - shrink);
+                                    let (lo2, hi2) = (mid - half, mid + half);
+                                    for (i, v) in vals.iter().enumerate() {
+                                        if let Some(x) = v {
+                                            if *x < lo2 || *x > hi2 { scores[i] += 1.0; }
+                                        }
+                                    }
+                                }
+                                // Normaliser les scores et calculer seuil (p95)
+                                for s in &mut scores { *s /= trees as f64; }
+                                let mut present_scores: Vec<f64> = vals.iter().zip(scores.iter())
+                                    .filter_map(|(v, s)| v.map(|_| *s))
+                                    .collect();
+                                present_scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                let idx = ((present_scores.len() as f64 - 1.0) * 0.95).round() as usize;
+                                let thr = present_scores[idx];
+                                let new_col: Vec<Option<f64>> = vals.into_iter().zip(scores.into_iter())
+                                    .map(|(v, s)| match v { Some(_) if s > thr => None, _ => v })
+                                    .collect();
+                                let s_new = Series::new(col_name, new_col);
+                                let _ = cleaned.with_column(s_new);
+                            }
+                        }
+                    }
+                    self.add_log(LogLevel::Success, format!("Isolation Forest (léger) appliqué sur {} colonnes", cols_to_clean.len()));
+                }
+                CleaningMethod::LSTM => {
+                    // Approche temporelle simple: rolling z-score (fenêtre 25) et suppression |z|>3
+                    let win = 25usize;
+                    for col_name in &cols_to_clean {
+                        if let Ok(col) = cleaned.column(col_name) {
+                            if let Ok(values) = col.f64() {
+                                let vals: Vec<Option<f64>> = values.into_iter().collect();
+                                let mut new_col: Vec<Option<f64>> = Vec::with_capacity(vals.len());
+                                for i in 0..vals.len() {
+                                    if let Some(x) = vals[i] {
+                                        let start = i.saturating_sub(win);
+                                        let window: Vec<f64> = vals[start..i].iter().filter_map(|v| *v).collect();
+                                        if window.len() >= 5 {
+                                            let mean = window.iter().copied().sum::<f64>() / window.len() as f64;
+                                            let var = window.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / window.len() as f64;
+                                            let std = var.sqrt().max(1e-9);
+                                            let z = (x - mean) / std;
+                                            if z.abs() > 3.0 { new_col.push(None); } else { new_col.push(Some(x)); }
+                                        } else {
+                                            new_col.push(Some(x));
+                                        }
+                                    } else { new_col.push(None); }
+                                }
+                                let s_new = Series::new(col_name, new_col);
+                                let _ = cleaned.with_column(s_new);
+                            }
+                        }
+                    }
+                    self.add_log(LogLevel::Success, format!("Rolling z-score (type LSTM) appliqué sur {} colonnes", cols_to_clean.len()));
+                }
+                CleaningMethod::AutoEncoder => {
+                    // Reconstruction par moyenne mobile exponentielle (EMA) et seuil via MAD
+                    let alpha = 0.2f64;
+                    for col_name in &cols_to_clean {
+                        if let Ok(col) = cleaned.column(col_name) {
+                            if let Ok(values) = col.f64() {
+                                let vals: Vec<Option<f64>> = values.into_iter().collect();
+                                let mut ema = None::<f64>;
+                                let mut residuals: Vec<f64> = Vec::with_capacity(vals.len());
+                                for v in &vals {
+                                    if let Some(x) = v {
+                                        ema = Some(match ema { Some(e) => alpha * x + (1.0 - alpha) * e, None => *x });
+                                        residuals.push((x - ema.unwrap()).abs());
+                                    }
+                                }
+                                if residuals.is_empty() { continue; }
+                                // MAD threshold
+                                let mut res_sorted = residuals.clone();
+                                res_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                let med = res_sorted[res_sorted.len() / 2];
+                                let mut devs: Vec<f64> = residuals.into_iter().map(|r| (r - med).abs()).collect();
+                                devs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                let mad = devs[devs.len() / 2] * 1.4826; // approx sigma
+                                let thr = med + 3.0 * mad.max(1e-9);
+                                // Apply
+                                ema = None;
+                                let mut new_col: Vec<Option<f64>> = Vec::with_capacity(vals.len());
+                                for v in vals {
+                                    if let Some(x) = v {
+                                        ema = Some(match ema { Some(e) => alpha * x + (1.0 - alpha) * e, None => x });
+                                        let res = (x - ema.unwrap()).abs();
+                                        if res > thr { new_col.push(None); } else { new_col.push(Some(x)); }
+                                    } else { new_col.push(None); }
+                                }
+                                let s_new = Series::new(col_name, new_col);
+                                let _ = cleaned.with_column(s_new);
+                            }
+                        }
+                    }
+                    self.add_log(LogLevel::Success, format!("AutoEncoder (EMA+MAD) appliqué sur {} colonnes", cols_to_clean.len()));
                 }
                 CleaningMethod::LinearInterpolation => {
                     // Interpolation linéaire
@@ -445,39 +908,6 @@ impl TTDProcessApp {
                     }
                     self.add_log(LogLevel::Success, format!("Forward Fill appliqué sur {} colonnes", cols_to_clean.len()));
                 }
-                CleaningMethod::MovingAverage => {
-                    // Moyenne mobile (fenêtre de 5 points)
-                    let window_size = 5;
-                    for col_name in &cols_to_clean {
-                        if let Ok(col) = cleaned.column(col_name) {
-                            if let Ok(values) = col.f64() {
-                                let values_vec: Vec<Option<f64>> = values.into_iter().collect();
-                                let mut smoothed_values: Vec<Option<f64>> = Vec::new();
-                                
-                                for i in 0..values_vec.len() {
-                                    let start = if i >= window_size / 2 { i - window_size / 2 } else { 0 };
-                                    let end = std::cmp::min(i + window_size / 2 + 1, values_vec.len());
-                                    
-                                    let window: Vec<f64> = values_vec[start..end]
-                                        .iter()
-                                        .filter_map(|&v| v)
-                                        .collect();
-                                    
-                                    if !window.is_empty() {
-                                        let avg = window.iter().sum::<f64>() / window.len() as f64;
-                                        smoothed_values.push(Some(avg));
-                                    } else {
-                                        smoothed_values.push(None);
-                                    }
-                                }
-                                
-                                let new_series = Series::new(col_name, smoothed_values);
-                                let _ = cleaned.replace(col_name, new_series);
-                            }
-                        }
-                    }
-                    self.add_log(LogLevel::Success, format!("Moyenne mobile (fenêtre=5) appliquée sur {} colonnes", cols_to_clean.len()));
-                }
                 _ => {
                     self.add_log(LogLevel::Warning, format!("Méthode {:?} pas encore implémentée", self.cleaning_method));
                     return;
@@ -487,6 +917,133 @@ impl TTDProcessApp {
             self.cleaned_data = Some(cleaned);
             self.add_log(LogLevel::Success, "Nettoyage terminé ! Voir les graphiques ci-dessous.".to_string());
         }
+    }
+
+    
+    fn get_scenario_df(&mut self, idx: usize) -> Option<(String, DataFrame)> {
+        if idx == usize::MAX {
+            // Scénario courant: utiliser sap_flow si présent, sinon source viz sélectionnée
+            if let Some(ref sap) = self.results.sap_flow { return Some(("Actuel".to_string(), sap.clone())); }
+            if let Some(ref df) = self.selected_viz_source { return Some(("Actuel".to_string(), df.clone())); }
+            return None;
+        }
+        if idx >= self.scenarios.len() { return None; }
+        let sc = &self.scenarios[idx];
+        if let Some(ref path) = sc.sap_flow_path {
+            if let Some(df) = self.scenario_series_cache.get(path).cloned() {
+                return Some((sc.name.clone(), df));
+            }
+            if let Ok(file) = fs::File::open(path) {
+                if let Ok(mut df) = polars::prelude::CsvReader::new(file).finish() {
+                    // TIMESTAMP en Datetime(us)
+                    if let Ok(col) = df.column("TIMESTAMP") {
+                        if col.dtype() == &DataType::Int64 {
+                            if let Ok(ts_cast) = col.cast(&DataType::Datetime(TimeUnit::Microseconds, None)) { let _ = df.with_column(ts_cast); }
+                        }
+                    }
+                    self.scenario_series_cache.insert(path.clone(), df.clone());
+                    return Some((sc.name.clone(), df));
+                }
+            }
+        }
+        None
+    }
+
+    fn list_numeric_columns(df: &DataFrame) -> Vec<String> {
+        df.get_columns()
+            .iter()
+            .filter(|c| c.name() != "TIMESTAMP" && c.dtype() == &DataType::Float64)
+            .map(|c| c.name().to_string())
+            .collect()
+    }
+
+    fn refresh_compare_df(&mut self) {
+        // Rassembler toutes les colonnes sélectionnées par scénario
+        let mut sources: Vec<(String, DataFrame, Vec<String>)> = Vec::new();
+
+        // Scénario courant: n'inclure que si des colonnes ont été sélectionnées
+        if self.include_current_in_compare {
+            if let Some((_name, df)) = self.get_scenario_df(usize::MAX) {
+                if let Some(cols) = self.scenario_selected_cols.get(&usize::MAX) {
+                    if !cols.is_empty() {
+                        sources.push(("Actuel".to_string(), df, cols.clone()));
+                    }
+                }
+            }
+        }
+
+        // Scénarios sauvegardés
+        let total_scenarios = self.scenarios.len();
+        for idx in 0..total_scenarios {
+            if let Some((name, df)) = self.get_scenario_df(idx) {
+                if let Some(cols) = self.scenario_selected_cols.get(&idx) {
+                    if !cols.is_empty() {
+                        sources.push((name, df, cols.clone()));
+                    }
+                }
+            }
+        }
+
+        if sources.is_empty() {
+            self.compare_combined_df = None;
+            return;
+        }
+
+        // Union des timestamps (accepte Datetime ou Int64)
+        let mut all_ts: Vec<i64> = Vec::new();
+        for (_name, df, _cols) in &sources {
+            if let Ok(col) = df.column("TIMESTAMP") {
+                match col.dtype() {
+                    DataType::Datetime(_, _) => {
+                        if let Ok(ts) = col.datetime() {
+                            for v in ts.into_iter().flatten() { all_ts.push(v); }
+                        }
+                    }
+                    DataType::Int64 => {
+                        if let Ok(ts) = col.i64() {
+                            for v in ts.into_iter().flatten() { all_ts.push(v); }
+                        }
+                    }
+                    _ => { /* ignorer autres types */ }
+                }
+            }
+        }
+        all_ts.sort(); all_ts.dedup();
+        if all_ts.is_empty() { self.compare_combined_df = None; return; }
+
+        let ts_series = Series::new("TIMESTAMP", all_ts.clone())
+            .cast(&DataType::Datetime(TimeUnit::Microseconds, None)).ok();
+        if ts_series.is_none() { self.compare_combined_df = None; return; }
+        let base = DataFrame::new(vec![ts_series.unwrap()]).ok();
+        if base.is_none() { self.compare_combined_df = None; return; }
+        let mut base_df = base.unwrap();
+
+        // Ajouter colonnes sélectionnées de chaque source (outer join sur TIMESTAMP)
+        for (sc_name, df, cols) in sources {
+            // Construire un df réduit avec TIMESTAMP et chaque colonne
+            for col in cols {
+                if df.get_column_names().iter().any(|c| *c == col) {
+                    let sub = df.select(["TIMESTAMP", &col]).ok();
+                    if let Some(mut subdf) = sub {
+                        let new_name = format!("{}::{}", sc_name, col);
+                        let _ = subdf.rename(&col, &new_name);
+                        // Assurer que TIMESTAMP est en Datetime(Microseconds) pour le join
+                        if let Ok(tsc) = subdf.column("TIMESTAMP") {
+                            if tsc.dtype() != &DataType::Datetime(TimeUnit::Microseconds, None) {
+                                if let Ok(casted) = tsc.cast(&DataType::Datetime(TimeUnit::Microseconds, None)) {
+                                    let _ = subdf.with_column(casted);
+                                }
+                            }
+                        }
+                        if let Ok(joined) = base_df.join(&subdf, ["TIMESTAMP"], ["TIMESTAMP"], polars::prelude::JoinArgs::new(JoinType::Left)) {
+                            base_df = joined;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.compare_combined_df = Some(base_df);
     }
     
     fn select_data_source(&mut self, data: &DataFrame) {
@@ -551,6 +1108,16 @@ impl TTDProcessApp {
         scenario.tm_method = self.sap_flow_params.tm_method;
         scenario.sap_flow_params = self.sap_flow_params.clone();
         
+        // Exporter sap_flow pour visualisation multi-scénarios
+        if let Some(ref sap) = self.results.sap_flow {
+            let csv_path = format!("scenarios/{}_sap_flow.csv", scenario.id);
+            if let Err(e) = crate::data_loader::export_to_csv(sap, &csv_path) {
+                self.add_log(LogLevel::Error, format!("Erreur export sap_flow CSV: {}", e));
+            } else {
+                scenario.sap_flow_path = Some(csv_path);
+            }
+        }
+
         // Créer le résumé des résultats
         scenario.results_summary = crate::scenarios::create_results_summary(&self.results);
         
@@ -654,12 +1221,8 @@ impl TTDProcessApp {
         if let (Some(header), Some(first_data)) = (self.preview_header_row, self.preview_first_data_row) {
             self.import_options.skip_before = header;
             self.import_options.header_row = 0;
-            
-            // Calculer combien de lignes ignorer entre l'en-tête et les données
-            if first_data > header + 1 {
-                // Il y a des lignes à ignorer entre l'en-tête et les données
-                // Ces lignes seront ignorées lors du chargement
-            }
+            // Lignes à ignorer entre l'en-tête et la première ligne de données
+            self.import_options.skip_between = first_data.saturating_sub(header + 1);
             
             self.add_log(
                 LogLevel::Info,
@@ -692,6 +1255,7 @@ impl TTDProcessApp {
             sheet_name,
             self.import_options.header_row,
             self.import_options.skip_before,
+            self.import_options.skip_between,
             self.import_options.skip_after,
         ) {
             Ok(mut df) => {
@@ -759,148 +1323,6 @@ impl TTDProcessApp {
         self.progress_message.clear();
     }
 
-    fn calculate_tslope(&mut self) {
-        let data_clone = self.data.clone();
-        if let Some(data) = &data_clone {
-            // Log des colonnes TC et SF disponibles
-            let col_names: Vec<String> = data.get_column_names().iter().map(|s| s.to_string()).collect();
-            let tc_sf_cols: Vec<String> = col_names.iter()
-                .filter(|c| {
-                    let upper = c.to_uppercase();
-                    upper.starts_with("TC_") || upper.starts_with("SF_")
-                })
-                .cloned()
-                .collect();
-            
-            if tc_sf_cols.is_empty() {
-                self.add_log(LogLevel::Warning, format!("Aucune colonne TC_ ou SF_ trouvée. Colonnes: {:?}", col_names));
-            } else {
-                self.add_log(LogLevel::Info, format!("Colonnes TC/SF trouvées: {:?}", tc_sf_cols));
-            }
-            
-            match calculations::calculate_tslope(data) {
-                Ok(tslope_df) => {
-                    self.results.tslope = Some(tslope_df);
-                    self.selected_result_view = "Tslope".to_string();
-                    self.add_log(LogLevel::Success, "Tslope calculé".to_string());
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur: {}", e)),
-            }
-        }
-    }
-
-    fn calculate_baseline(&mut self) {
-        if let (Some(data), Some(tslope)) = (&self.data, &self.results.tslope) {
-            match calculations::calculate_baseline(data, tslope, &self.config.pattern) {
-                Ok(baseline_df) => {
-                    self.results.baseline = Some(baseline_df);
-                    self.selected_result_view = "Baseline".to_string();
-                    self.add_log(LogLevel::Success, "Baseline calculée".to_string());
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur: {}", e)),
-            }
-        }
-    }
-
-    fn calculate_delta_t(&mut self) {
-        if let (Some(data), Some(baseline)) = (&self.data, &self.results.baseline) {
-            match calculations::calculate_delta_t(data, baseline) {
-                Ok(delta_t_df) => {
-                    self.results.delta_t = Some(delta_t_df);
-                    self.selected_result_view = "Delta-T".to_string();
-                    self.add_log(LogLevel::Success, "Delta-T calculé".to_string());
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur: {}", e)),
-            }
-        }
-    }
-
-    fn calculate_t600(&mut self) {
-        if let Some(delta_t) = &self.results.delta_t {
-            match calculations::create_t600_dataframe(delta_t, &self.config.pattern) {
-                Ok(t600_df) => {
-                    self.results.t600 = Some(t600_df);
-                    self.selected_result_view = "T600".to_string();
-                    self.add_log(LogLevel::Success, "T600 calculé".to_string());
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur: {}", e)),
-            }
-        }
-    }
-
-    fn calculate_tm(&mut self) {
-        if let Some(t600) = &self.results.t600 {
-            let method_name = match self.sap_flow_params.tm_method {
-                crate::types::TmMethod::Default { .. } => "Default",
-                crate::types::TmMethod::MovingWindow { .. } => "MovingWindow",
-                crate::types::TmMethod::Predawn { .. } => "Predawn",
-                crate::types::TmMethod::DoubleRegression { .. } => "DoubleRegression",
-                crate::types::TmMethod::VpdPar { .. } => "VpdPar",
-            };
-            
-            match calculations::calculate_tm(t600, self.sap_flow_params.tm_method) {
-                Ok(tm_df) => {
-                    self.results.tm = Some(tm_df);
-                    self.selected_result_view = "Tm".to_string();
-                    self.add_log(LogLevel::Success, format!("Tm calculé (méthode: {})", method_name));
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur Tm: {}", e)),
-            }
-        }
-    }
-
-    fn calculate_stm(&mut self) {
-        if let (Some(tm), Some(t600)) = (&self.results.tm, &self.results.t600) {
-            match calculations::calculate_stm(tm, t600) {
-                Ok(stm_df) => {
-                    self.results.stm = Some(stm_df);
-                    self.selected_result_view = "sTm".to_string();
-                    self.add_log(LogLevel::Success, "sTm calculé".to_string());
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur sTm: {}", e)),
-            }
-        }
-    }
-
-    fn calculate_tmi(&mut self) {
-        if let (Some(tm), Some(stm), Some(t600)) = (&self.results.tm, &self.results.stm, &self.results.t600) {
-            match calculations::calculate_tmi(tm, stm, t600) {
-                Ok(tmi_df) => {
-                    self.results.tmi = Some(tmi_df);
-                    self.selected_result_view = "Tmi".to_string();
-                    self.add_log(LogLevel::Success, "Tmi calculé".to_string());
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur Tmi: {}", e)),
-            }
-        }
-    }
-
-    fn calculate_k(&mut self) {
-        if let (Some(tmi), Some(t600)) = (&self.results.tmi, &self.results.t600) {
-            match calculations::calculate_k(tmi, t600) {
-                Ok(k_df) => {
-                    self.results.k = Some(k_df);
-                    self.selected_result_view = "K".to_string();
-                    self.add_log(LogLevel::Success, "K calculé".to_string());
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur K: {}", e)),
-            }
-        }
-    }
-
-    fn calculate_sap_flow(&mut self) {
-        if let Some(k) = &self.results.k {
-            match calculations::calculate_sapflow_granier(k, self.sap_flow_params.alpha, self.sap_flow_params.beta) {
-                Ok(sap_flow_df) => {
-                    self.results.sap_flow = Some(sap_flow_df);
-                    self.selected_result_view = "SapFlow".to_string();
-                    self.add_log(LogLevel::Success, format!("Flux de sève calculé (α={}, β={})", self.sap_flow_params.alpha, self.sap_flow_params.beta));
-                }
-                Err(e) => self.add_log(LogLevel::Error, format!("Erreur Sap Flow: {}", e)),
-            }
-        }
-    }
-
     fn show_dataframe_preview(&self, ui: &mut egui::Ui, data: &DataFrame, title: &str) {
         use egui_extras::{TableBuilder, Column};
         
@@ -915,7 +1337,8 @@ impl TTDProcessApp {
         
         // Créer un contexte d'ID unique pour ce tableau
         ui.push_id(title, |ui| {
-            egui::ScrollArea::both().max_height(400.0).show(ui, |ui| {
+            let table_max_h = if title == "Données brutes" { 600.0 } else { 400.0 };
+            egui::ScrollArea::both().max_height(table_max_h).show(ui, |ui| {
                 TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
@@ -934,17 +1357,39 @@ impl TTDProcessApp {
                         body.row(18.0, |mut row| {
                             for col in data.get_columns() {
                                 row.col(|ui| {
+                                    // 1) Colonne Datetime -> format humain
+                                    if let Ok(tsc) = col.datetime() {
+                                        if let Some(ts) = tsc.get(row_idx) {
+                                            let secs = ts / 1_000_000;
+                                            let nanos = ((ts % 1_000_000) as u32) * 1000;
+                                            if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos) {
+                                                ui.label(dt.format("%Y-%m-%d %H:%M:%S").to_string());
+                                            } else { ui.label("-"); }
+                                        } else { ui.label("-"); }
+                                        return;
+                                    }
+
+                                    // 2) Int64 qui ressemble à epoch en microsecondes -> format humain
+                                    if col.dtype() == &polars::prelude::DataType::Int64 {
+                                        if let Ok(ch) = col.i64() {
+                                            if let Some(v) = ch.get(row_idx) {
+                                                if v.abs() >= 1_000_000_000_000 { // heuristique µs
+                                                    let secs = v / 1_000_000;
+                                                    let nanos = ((v % 1_000_000) as u32) * 1000;
+                                                    if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos) {
+                                                        ui.label(dt.format("%Y-%m-%d %H:%M:%S").to_string());
+                                                    } else { ui.label(format!("{}", v)); }
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 3) Autres types -> rendu texte limité
                                     if let Ok(value) = col.get(row_idx) {
                                         let text = format!("{}", value);
-                                        // Limiter la longueur du texte
-                                        if text.len() > 50 {
-                                            ui.label(format!("{}...", &text[..50]));
-                                        } else {
-                                            ui.label(text);
-                                        }
-                                    } else {
-                                        ui.label("-");
-                                    }
+                                        if text.len() > 50 { ui.label(format!("{}...", &text[..50])); } else { ui.label(text); }
+                                    } else { ui.label("-"); }
                                 });
                             }
                         });
@@ -970,29 +1415,61 @@ impl eframe::App for TTDProcessApp {
                     self.preview_header_row = None;
                     self.preview_first_data_row = None;
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "Prévisualisation chargée (thread)".to_string());
                 }
-                AsyncEvent::DataLoaded(df, cols) => {
+                AsyncEvent::DataLoadedAt(stage, df, cols) => {
+                    let stage_up = stage.to_lowercase();
                     self.available_columns = cols.clone();
                     self.selected_columns = vec![false; cols.len()];
-                    self.data = Some(df);
+                    match stage_up.as_str() {
+                        "brut" => { self.data = Some(df.clone()); self.selected_result_view = String::new(); }
+                        "tslope" => { self.results.tslope = Some(df.clone()); self.selected_result_view = "Tslope".to_string(); }
+                        "baseline" => { self.results.baseline = Some(df.clone()); self.selected_result_view = "Baseline".to_string(); }
+                        "delta t" | "delta_t" | "deltat" => { self.results.delta_t = Some(df.clone()); self.selected_result_view = "Delta-T".to_string(); }
+                        "t600" => { self.results.t600 = Some(df.clone()); self.selected_result_view = "T600".to_string(); }
+                        "tm" => { self.results.tm = Some(df.clone()); self.selected_result_view = "Tm".to_string(); }
+                        "stm" | "sTm" => { self.results.stm = Some(df.clone()); self.selected_result_view = "sTm".to_string(); }
+                        "tmi" => { self.results.tmi = Some(df.clone()); self.selected_result_view = "Tmi".to_string(); }
+                        "k" => { self.results.k = Some(df.clone()); self.selected_result_view = "K".to_string(); }
+                        "sapflow" | "sap_flow" | "sap flow" => { self.results.sap_flow = Some(df.clone()); self.selected_result_view = "SapFlow".to_string(); }
+                        _ => { self.data = Some(df.clone()); }
+                    }
+                    self.selected_viz_source = Some(df.clone());
+                    self.show_preview = false;
+                    self.preview_rows.clear();
+                    self.preview_header_row = None;
+                    self.preview_first_data_row = None;
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
-                    self.add_log(LogLevel::Success, "Données chargées (thread)".to_string());
+                    self.progress_percent = 1.0;
+                    self.add_log(LogLevel::Success, format!("Données '{}' chargées (thread)", stage));
                 }
                 AsyncEvent::Error(msg) => {
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
+                    self.progress_percent = 0.0;
                     self.add_log(LogLevel::Error, msg);
                 }
                 AsyncEvent::Log(level, msg) => {
                     self.add_log(level, msg);
                 }
+                AsyncEvent::ProgressPct(p, msg) => {
+                    self.progress_percent = p.max(0.0).min(1.0);
+                    self.progress_message = msg;
+                }
                 AsyncEvent::TslopeDone(df) => {
                     self.results.tslope = Some(df);
                     self.selected_result_view = "Tslope".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "Tslope calculé (thread)".to_string());
                 }
@@ -1000,6 +1477,8 @@ impl eframe::App for TTDProcessApp {
                     self.results.baseline = Some(df);
                     self.selected_result_view = "Baseline".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "Baseline calculée (thread)".to_string());
                 }
@@ -1007,6 +1486,8 @@ impl eframe::App for TTDProcessApp {
                     self.results.delta_t = Some(df);
                     self.selected_result_view = "Delta-T".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "Delta-T calculé (thread)".to_string());
                 }
@@ -1014,6 +1495,8 @@ impl eframe::App for TTDProcessApp {
                     self.results.t600 = Some(df);
                     self.selected_result_view = "T600".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "T600 calculé (thread)".to_string());
                 }
@@ -1021,6 +1504,8 @@ impl eframe::App for TTDProcessApp {
                     self.results.tm = Some(df);
                     self.selected_result_view = "Tm".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "Tm calculé (thread)".to_string());
                 }
@@ -1028,6 +1513,8 @@ impl eframe::App for TTDProcessApp {
                     self.results.stm = Some(df);
                     self.selected_result_view = "sTm".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "sTm calculé (thread)".to_string());
                 }
@@ -1035,6 +1522,8 @@ impl eframe::App for TTDProcessApp {
                     self.results.tmi = Some(df);
                     self.selected_result_view = "Tmi".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "Tmi calculé (thread)".to_string());
                 }
@@ -1042,6 +1531,8 @@ impl eframe::App for TTDProcessApp {
                     self.results.k = Some(df);
                     self.selected_result_view = "K".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "K calculé (thread)".to_string());
                 }
@@ -1049,17 +1540,30 @@ impl eframe::App for TTDProcessApp {
                     self.results.sap_flow = Some(df);
                     self.selected_result_view = "SapFlow".to_string();
                     self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
                     self.progress_message.clear();
                     self.add_log(LogLevel::Success, "Flux de sève calculé (thread)".to_string());
+                }
+                AsyncEvent::AllCalculationsDone(results) => {
+                    self.results = results;
+                    self.is_loading = false;
+                    self.has_background_task = false;
+                    if let Some(start) = self.task_start.take() { self.last_task_duration = Some(start.elapsed()); }
+                    self.progress_message.clear();
+                    self.add_log(LogLevel::Success, "Tous les calculs terminés".to_string());
                 }
             }
         }
 
+        if self.has_background_task && self.task_start.is_some() {
+            ctx.request_repaint();
+        }
+
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
-                ui.heading("🌳 TTDProcess - Analyse de Flux de Sève");
+                ui.heading("🌿 TTDProcess - Analyse de Flux de Sève");
                 ui.separator();
-                
                 if ui.button("📁 Ouvrir").clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Excel", &["xlsx", "xls"]).pick_file() {
                         self.import_options.file_path = path.display().to_string();
@@ -1069,15 +1573,40 @@ impl eframe::App for TTDProcessApp {
                         // La prévisualisation détaillée se fait via le bouton dédié (asynchrone)
                     }
                 }
-                
-                if ui.button("💾 Exporter").clicked() {
-                    if let Some(data) = &self.data {
-                        if let Some(path) = rfd::FileDialog::new().save_file() {
-                            let path_str = path.display().to_string();
-                            let _ = data_loader::export_to_csv(data, &path_str);
-                        }
+                ui.separator();
+                // Barre d'export intégrée au menu supérieur
+                ui.horizontal(|ui| {
+                    ui.label("Exporter:");
+                    // Sélection dataset (labels possédés)
+                    let labels: Vec<String> = {
+                        let items = self.available_export_items();
+                        items.into_iter().map(|(l, _)| l).collect()
+                    };
+                    if !labels.is_empty() && !labels.iter().any(|l| l == &self.export_selection) {
+                        self.export_selection = labels[0].clone();
                     }
-                }
+                    egui::ComboBox::from_id_source("export_dataset_top")
+                        .selected_text(if self.export_selection.is_empty() { "(aucune donnée)".to_string() } else { self.export_selection.clone() })
+                        .show_ui(ui, |ui| {
+                            for lab in &labels {
+                                ui.selectable_value(&mut self.export_selection, lab.clone(), lab);
+                            }
+                        });
+                    // Format
+                    egui::ComboBox::from_id_source("export_format_top")
+                        .selected_text(match self.export_format { ExportFormat::Csv => "CSV", ExportFormat::Excel => "Excel" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.export_format, ExportFormat::Csv, "CSV");
+                            ui.selectable_value(&mut self.export_format, ExportFormat::Excel, "Excel");
+                        });
+                    // Bouton
+                    let can_export = !labels.is_empty();
+                    ui.add_enabled_ui(can_export, |ui| {
+                        if ui.button("💾 Exporter").clicked() {
+                            self.export_selected();
+                        }
+                    });
+                });
             });
         });
 
@@ -1092,6 +1621,7 @@ impl eframe::App for TTDProcessApp {
             ui.separator();
             ui.selectable_value(&mut self.current_tab, AppTab::Visualization, "📈 Visualisation");
             ui.selectable_value(&mut self.current_tab, AppTab::Journal, "📝 Journal");
+            ui.selectable_value(&mut self.current_tab, AppTab::Documentation, "📖 Documentation");
         });
 
         egui::TopBottomPanel::bottom("log_panel").default_height(120.0).show(ctx, |ui| {
@@ -1130,53 +1660,121 @@ impl eframe::App for TTDProcessApp {
                             });
                             
                             ui.checkbox(&mut self.config.auto_correct, "Correction automatique des timestamps");
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Importer en tant que:");
+                                egui::ComboBox::from_id_source("import_stage_select")
+                                    .selected_text(self.import_stage.clone())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.import_stage, "Brut".to_string(), "Brut");
+                                        ui.selectable_value(&mut self.import_stage, "Tslope".to_string(), "Tslope");
+                                        ui.selectable_value(&mut self.import_stage, "Baseline".to_string(), "Baseline");
+                                        ui.selectable_value(&mut self.import_stage, "Delta T".to_string(), "Delta T");
+                                        ui.selectable_value(&mut self.import_stage, "T600".to_string(), "T600");
+                                        ui.selectable_value(&mut self.import_stage, "Tm".to_string(), "Tm");
+                                        ui.selectable_value(&mut self.import_stage, "sTm".to_string(), "sTm");
+                                        ui.selectable_value(&mut self.import_stage, "Tmi".to_string(), "Tmi");
+                                        ui.selectable_value(&mut self.import_stage, "K".to_string(), "K");
+                                        ui.selectable_value(&mut self.import_stage, "SapFlow".to_string(), "SapFlow");
+                                    });
+                            });
                             
                             ui.add_space(5.0);
                             ui.label("💡 Le pattern définit les intervalles de temps entre les mesures (en secondes)");
                         });
                         
                         ui.add_space(10.0);
-                        
-                        ui.group(|ui| {
-                            ui.label("📁 Fichier sélectionné:");
-                            if self.import_options.file_path.is_empty() {
-                                ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "Aucun fichier");
-                            } else {
-                                ui.label(&self.import_options.file_path);
+
+                        if self.has_background_task {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                let msg = if self.progress_message.is_empty() { "Calcul en cours...".to_string() } else { self.progress_message.clone() };
+                                ui.label(msg);
+                                let d = if let Some(start) = self.task_start { start.elapsed() } else { self.last_task_duration.unwrap_or_else(|| std::time::Duration::from_secs(0)) };
+                                let h = d.as_secs() / 3600; let m = (d.as_secs() % 3600) / 60; let s = d.as_secs() % 60;
+                                ui.label(format!("⏱ {:02}:{:02}:{:02}", h, m, s));
+                            });
+                            ui.add(egui::ProgressBar::new(self.progress_percent.clamp(0.0, 1.0)).show_percentage().text(self.progress_message.clone()));
+                            ui.add_space(10.0);
+                        } else if let Some(d) = self.last_task_duration {
+                            let h = d.as_secs() / 3600; let m = (d.as_secs() % 3600) / 60; let s = d.as_secs() % 60;
+                            ui.label(format!("⏱ Dernier calcul: {:02}:{:02}:{:02}", h, m, s));
+                            ui.add_space(10.0);
+                        }
+
+                        ui.horizontal(|ui| {
+                            if ui.button("♻ Réinitialiser l'étape").clicked() {
+                                let step = self.current_calc_step.clone();
+                                self.reset_from_step(step);
+                            }
+                            if ui.button("🗑 Réinitialiser tout").clicked() {
+                                self.reset_all_results();
                             }
                         });
+                        ui.add_space(6.0);
                         
-                        ui.add_space(10.0);
-                    
-                    // Bouton de prévisualisation (asynchrone)
-                    ui.horizontal(|ui| {
-                        if ui.button("👁 Prévisualiser 15 lignes").clicked() {
-                            if self.import_options.file_path.is_empty() {
-                                self.add_log(LogLevel::Warning, "Sélectionnez d'abord un fichier".to_string());
-                            } else {
-                                self.is_loading = true;
-                                self.progress_message = "Prévisualisation en cours...".to_string();
-                                let sender = self.data_sender.clone();
-                                let file_path = self.import_options.file_path.clone();
-                                let sheet = if self.selected_sheet_idx < self.available_sheets.len() {
-                                    Some(self.available_sheets[self.selected_sheet_idx].clone())
-                                } else { None };
-                                thread::spawn(move || {
-                                    let res = data_loader::preview_excel_file(&file_path, sheet.as_deref(), 15);
-                                    match res {
-                                        Ok(rows) => { let _ = sender.send(AsyncEvent::PreviewLoaded(rows)); }
-                                        Err(e) => { let _ = sender.send(AsyncEvent::Error(format!("Erreur prévisualisation: {}", e))); }
+                        ui.group(|ui| {
+                            ui.heading("📁 Source");
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                // Colonne gauche: chemin + sélection de feuille
+                                ui.vertical(|ui| {
+                                    if self.import_options.file_path.is_empty() {
+                                        ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "Aucun fichier sélectionné (utilisez '📁 Ouvrir' en haut)");
+                                    } else {
+                                        ui.label(&self.import_options.file_path);
+                                        if !self.available_sheets.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Feuille:");
+                                                let current = self.available_sheets.get(self.selected_sheet_idx).cloned().unwrap_or_default();
+                                                egui::ComboBox::from_id_source("sheet_select")
+                                                    .selected_text(current)
+                                                    .show_ui(ui, |ui| {
+                                                        for (i, s) in self.available_sheets.iter().enumerate() {
+                                                            ui.selectable_value(&mut self.selected_sheet_idx, i, s);
+                                                        }
+                                                    });
+                                                ui.label(format!("({} feuilles)", self.available_sheets.len()));
+                                            });
+                                        }
                                     }
                                 });
-                            }
-                        }
-                        
-                        if ui.button("🔄 Réinitialiser").clicked() {
-                            self.preview_header_row = None;
-                            self.preview_first_data_row = None;
-                            self.show_preview = false;
-                        }
-                    });
+                                // Colonne droite: actions, alignées en haut et à droite
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                    if ui.button("🔄 Réinitialiser").clicked() {
+                                        self.preview_header_row = None;
+                                        self.preview_first_data_row = None;
+                                        self.show_preview = false;
+                                    }
+                                    if ui.button("👁 Prévisualiser 15 lignes").clicked() {
+                                        if self.import_options.file_path.is_empty() {
+                                            self.add_log(LogLevel::Warning, "Sélectionnez d'abord un fichier".to_string());
+                                        } else {
+                                            // Indicateurs de chargement
+                                            self.is_loading = true;
+                                            self.has_background_task = true;
+                                            self.task_start = Some(Instant::now());
+                                            self.progress_message = "Chargement de l'aperçu...".to_string();
+                                            let sender = self.data_sender.clone();
+                                            let file_path = self.import_options.file_path.clone();
+                                            let sheet = if !self.available_sheets.is_empty() {
+                                                Some(self.available_sheets[self.selected_sheet_idx].clone())
+                                            } else { None };
+                                            thread::spawn(move || {
+                                                let res = data_loader::preview_excel_file(&file_path, sheet.as_deref(), 15);
+                                                match res {
+                                                    Ok(rows) => { let _ = sender.send(AsyncEvent::PreviewLoaded(rows)); }
+                                                    Err(e) => { let _ = sender.send(AsyncEvent::Error(format!("Erreur prévisualisation: {}", e))); }
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                        });
+
+                        ui.add_space(10.0);
                     
                     ui.add_space(10.0);
                     
@@ -1300,20 +1898,24 @@ impl eframe::App for TTDProcessApp {
                             self.add_log(LogLevel::Warning, "Aucun fichier sélectionné. Cliquez sur 'Ouvrir'".to_string());
                         } else {
                             self.reset_all_results();
+                            // Indicateurs de chargement
                             self.is_loading = true;
-                            self.progress_message = "Chargement du fichier...".to_string();
-
+                            self.has_background_task = true;
+                            self.task_start = Some(Instant::now());
+                            self.progress_message = "Chargement des données...".to_string();
+                            self.progress_percent = 0.0;
                             let sender = self.data_sender.clone();
                             let file_path = self.import_options.file_path.clone();
                             let header_row = self.import_options.header_row;
                             let skip_before = self.import_options.skip_before;
+                            let skip_between = self.import_options.skip_between;
                             let skip_after = self.import_options.skip_after;
                             let sheet = if self.selected_sheet_idx < self.available_sheets.len() {
                                 Some(self.available_sheets[self.selected_sheet_idx].clone())
                             } else { None };
-
                             let auto_correct = self.config.auto_correct;
                             let pattern = self.config.pattern.clone();
+                            let stage = self.import_stage.clone();
 
                             thread::spawn(move || {
                                 let log = |lvl: LogLevel, msg: String| {
@@ -1325,6 +1927,7 @@ impl eframe::App for TTDProcessApp {
                                     sheet.as_deref(),
                                     header_row,
                                     skip_before,
+                                    skip_between,
                                     skip_after,
                                 );
 
@@ -1337,19 +1940,80 @@ impl eframe::App for TTDProcessApp {
                                         log(LogLevel::Success, format!("Fichier chargé: {} lignes, {} colonnes", df.height(), df.width()));
 
                                         // Vérifier/corriger le pattern si demandé
-                                        if auto_correct {
+                                        if auto_correct && stage.to_lowercase() == "brut" {
+                                            let _ = sender.send(AsyncEvent::ProgressPct(0.05, "Validation du pattern...".to_string()));
                                             match crate::timestamp_utils::check_timestamp_pattern(&df, &pattern) {
                                                 Ok(validation) => {
                                                     if !validation.is_valid {
                                                         log(LogLevel::Warning, format!("Pattern invalide: {} anomalies", validation.anomalies_count));
-                                                        match crate::timestamp_utils::add_missing_dates_and_interpolate(&df, &pattern) {
-                                                            Ok(corrected) => {
-                                                                let added_rows = corrected.height() - df.height();
-                                                                *df = corrected;
-                                                                log(LogLevel::Success, format!("{} lignes ajoutées", added_rows));
-                                                            }
-                                                            Err(e) => log(LogLevel::Error, format!("Erreur correction: {}", e)),
+                                                        // Correction parallèle avec progression
+                                                        let _ = sender.send(AsyncEvent::ProgressPct(0.10, "Correction: préparation...".to_string()));
+                                                        use polars::prelude::*;
+                                                        use rayon::prelude::*;
+                                                        // Récupérer TIMESTAMP (i64 micros)
+                                                        let ts_col = df.column("TIMESTAMP").map_err(|e| anyhow::anyhow!(e.to_string())).unwrap();
+                                                        let ts_vals: Vec<i64> = match ts_col.dtype() {
+                                                            DataType::Datetime(_, _) => ts_col.datetime().unwrap().into_iter().flatten().collect(),
+                                                            DataType::Int64 => ts_col.i64().unwrap().into_iter().flatten().collect(),
+                                                            _ => { let _ = sender.send(AsyncEvent::Error("Type TIMESTAMP non supporté".to_string())); return; }
+                                                        };
+                                                        if ts_vals.len() < 2 { let _ = sender.send(AsyncEvent::ProgressPct(1.0, "Correction inutile".to_string())); }
+                                                        let first = *ts_vals.first().unwrap();
+                                                        let last = *ts_vals.last().unwrap();
+                                                        if last <= first { let _ = sender.send(AsyncEvent::ProgressPct(1.0, "Aucune extension temporelle".to_string())); }
+                                                        // Estimation nombre de pas
+                                                        let mut estimate: usize = 1;
+                                                        let mut t = first;
+                                                        let mut pos = 0usize;
+                                                        while t < last && estimate < 2_000_000 {
+                                                            let step = pattern[pos];
+                                                            t = t.saturating_add(step.saturating_mul(1_000_000));
+                                                            estimate += 1;
+                                                            pos = (pos + 1) % pattern.len();
                                                         }
+                                                        let _ = sender.send(AsyncEvent::ProgressPct(0.20, "Construction de la grille temporelle...".to_string()));
+                                                        // Construire expected_timestamps avec mises à jour
+                                                        let mut expected: Vec<i64> = Vec::with_capacity(estimate);
+                                                        let mut cur = first; expected.push(cur);
+                                                        pos = 0;
+                                                        let mut count: usize = 1;
+                                                        while cur < last && count < 2_000_000 {
+                                                            let step = pattern[pos];
+                                                            cur = cur.saturating_add(step.saturating_mul(1_000_000));
+                                                            expected.push(cur);
+                                                            count += 1;
+                                                            pos = (pos + 1) % pattern.len();
+                                                            if count % 10_000 == 0 {
+                                                                let prog = 0.20 + 0.30 * (count as f32 / estimate.max(1) as f32);
+                                                                let _ = sender.send(AsyncEvent::ProgressPct(prog.min(0.50), format!("Construction: {} / {}", count, estimate)));
+                                                            }
+                                                        }
+                                                        let _ = sender.send(AsyncEvent::ProgressPct(0.55, "Interpolation des colonnes...".to_string()));
+                                                        // Séries temporelles chunkées
+                                                        let ts_series = Series::new("ts", ts_vals.clone()).cast(&DataType::Datetime(TimeUnit::Microseconds, None)).unwrap();
+                                                        let ts_chunked = ts_series.datetime().unwrap();
+                                                        // Colonnes numériques à interpoler (hors TIMESTAMP)
+                                                        let col_names: Vec<String> = df.get_column_names().iter().filter(|&&name| name != "TIMESTAMP").map(|s| s.to_string()).collect();
+                                                        let numeric: Vec<String> = col_names.iter().filter_map(|n| df.column(n).ok().filter(|c| c.dtype().is_numeric()).map(|_| n.clone())).collect();
+                                                        let total = numeric.len().max(1);
+                                                        // Interpolations en parallèle
+                                                        let results: Vec<(String, Vec<Option<f64>>)> = numeric.par_iter().enumerate().map(|(i, name)| {
+                                                            let col = df.column(name).unwrap();
+                                                            let cf = if col.dtype() == &DataType::Float64 { col.clone() } else { col.cast(&DataType::Float64).unwrap() };
+                                                            let vals = crate::timestamp_utils::interpolate_column(&ts_chunked, &cf.f64().unwrap().clone(), &expected).unwrap_or_else(|_| vec![None; expected.len()]);
+                                                            // Progression
+                                                            let _ = sender.send(AsyncEvent::ProgressPct(0.55 + 0.40 * ((i + 1) as f32 / total as f32), format!("Interpolation: {} / {}", i + 1, total)));
+                                                            (name.clone(), vals)
+                                                        }).collect();
+                                                        // Construire le nouveau DF
+                                                        let mut new_df = DataFrame::new(vec![Series::new("TIMESTAMP", expected.clone())]).unwrap();
+                                                        for (name, vals) in results {
+                                                            let _ = new_df.with_column(Series::new(&name, vals));
+                                                        }
+                                                        let added_rows = new_df.height().saturating_sub(df.height());
+                                                        *df = new_df;
+                                                        log(LogLevel::Success, format!("{} lignes ajoutées", added_rows));
+                                                        let _ = sender.send(AsyncEvent::ProgressPct(1.0, "Correction terminée".to_string()));
                                                     } else {
                                                         log(LogLevel::Success, "Pattern valide".to_string());
                                                     }
@@ -1358,8 +2022,18 @@ impl eframe::App for TTDProcessApp {
                                             }
                                         }
 
+                                        // Normaliser TIMESTAMP en Datetime(µs) pour les niveaux intermédiaires
+                                        if df.get_column_names().contains(&"TIMESTAMP") {
+                                            if let Ok(col) = df.column("TIMESTAMP") {
+                                                if matches!(col.dtype(), DataType::Int64) {
+                                                    if let Ok(c) = col.cast(&DataType::Datetime(TimeUnit::Microseconds, None)) {
+                                                        let _ = df.with_column(c);
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let cols: Vec<String> = df.get_column_names().iter().map(|s| s.to_string()).collect();
-                                        let _ = sender.send(AsyncEvent::DataLoaded(df.clone(), cols));
+                                        let _ = sender.send(AsyncEvent::DataLoadedAt(stage.clone(), df.clone(), cols));
                                     }
                                     Err(e) => {
                                         let _ = sender.send(AsyncEvent::Error(format!("Erreur: {}", e)));
@@ -1410,161 +2084,282 @@ impl eframe::App for TTDProcessApp {
                         ui.group(|ui| {
                             ui.heading("🎯 Sélection des Données");
                             ui.separator();
-                            
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Source:");
-                                
-                                if self.data.is_some() && ui.selectable_label(false, "📥 Données brutes").clicked() {
+                            ui.horizontal(|ui| {
+                                // Dropdown Source
+                                ui.menu_button("📦 Source", |ui| {
                                     if let Some(data) = self.data.clone() {
-                                        self.select_data_source(&data);
+                                        if ui.button("📥 Données brutes").clicked() { self.select_data_source(&data); ui.close_menu(); }
                                     }
-                                }
-                                
-                                if self.results.tslope.is_some() && ui.selectable_label(false, "1️⃣ Tslope").clicked() {
-                                    if let Some(data) = self.results.tslope.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                                
-                                if self.results.baseline.is_some() && ui.selectable_label(false, "2️⃣ Baseline").clicked() {
-                                    if let Some(data) = self.results.baseline.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                                
-                                if self.results.delta_t.is_some() && ui.selectable_label(false, "3️⃣ Delta-T").clicked() {
-                                    if let Some(data) = self.results.delta_t.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                                
-                                if self.results.t600.is_some() && ui.selectable_label(false, "4️⃣ T600").clicked() {
-                                    if let Some(data) = self.results.t600.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                                
-                                if self.results.tm.is_some() && ui.selectable_label(false, "5️⃣ Tm").clicked() {
-                                    if let Some(data) = self.results.tm.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                                
-                                if self.results.stm.is_some() && ui.selectable_label(false, "6️⃣ sTm").clicked() {
-                                    if let Some(data) = self.results.stm.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                                
-                                if self.results.tmi.is_some() && ui.selectable_label(false, "7️⃣ Tmi").clicked() {
-                                    if let Some(data) = self.results.tmi.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                                
-                                if self.results.k.is_some() && ui.selectable_label(false, "8️⃣ K").clicked() {
-                                    if let Some(data) = self.results.k.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                                
-                                if self.results.sap_flow.is_some() && ui.selectable_label(false, "9️⃣ Flux de Sève").clicked() {
-                                    if let Some(data) = self.results.sap_flow.clone() {
-                                        self.select_data_source(&data);
-                                    }
-                                }
-                            });
-                            
-                            ui.add_space(5.0);
-                            
-                            // Sélection des colonnes
-                            if !self.available_columns.is_empty() {
-                                ui.label("📋 Colonnes disponibles:");
-                                ui.horizontal_wrapped(|ui| {
-                                    for (idx, col_name) in self.available_columns.iter().enumerate() {
-                                        if col_name != "TIMESTAMP" && idx < self.selected_columns.len() {
-                                            if ui.checkbox(&mut self.selected_columns[idx], col_name).changed() {
-                                                // Mettre à jour les colonnes sélectionnées du visualizer
+                                    if let Some(data) = self.results.tslope.clone() { if ui.button("🧮 Tslope").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    if let Some(data) = self.results.baseline.clone() { if ui.button("📏 Baseline").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    if let Some(data) = self.results.delta_t.clone() { if ui.button("🌡️ Delta-T").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    if let Some(data) = self.results.t600.clone() { if ui.button("⏰ T600").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    if let Some(data) = self.results.tm.clone() { if ui.button("🌙 Tm").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    if let Some(data) = self.results.stm.clone() { if ui.button("📈 sTm").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    if let Some(data) = self.results.tmi.clone() { if ui.button("🔄 Tmi").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    if let Some(data) = self.results.k.clone() { if ui.button("📊 K").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    if let Some(data) = self.results.sap_flow.clone() { if ui.button("🌊 Flux de Sève").clicked() { self.select_data_source(&data); ui.close_menu(); } }
+                                    let cmp = self.compare_combined_df.clone();
+                                    if let Some(dfc) = cmp { if ui.button("🔗 Comparaison Scénarios").clicked() { self.select_data_source(&dfc); ui.close_menu(); } }
+                                });
+
+                                ui.add_space(8.0);
+
+                                // Dropdown Colonnes
+                                ui.menu_button("🧩 Colonnes", |ui| {
+                                    if self.available_columns.is_empty() {
+                                        ui.label("Aucune source");
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            if ui.button("✓ Tout").clicked() {
+                                                for i in 0..self.selected_columns.len() { if i < self.available_columns.len() && self.available_columns[i] != "TIMESTAMP" { self.selected_columns[i] = true; } }
                                                 self.visualizer.selected_columns.clear();
-                                                for (i, selected) in self.selected_columns.iter().enumerate() {
-                                                    if *selected && i < self.available_columns.len() {
-                                                        self.visualizer.selected_columns.push(self.available_columns[i].clone());
+                                                for (i, selected) in self.selected_columns.iter().enumerate() { if *selected && i < self.available_columns.len() { self.visualizer.selected_columns.push(self.available_columns[i].clone()); } }
+                                            }
+                                            if ui.button("✗ Rien").clicked() {
+                                                for s in self.selected_columns.iter_mut() { *s = false; }
+                                                self.visualizer.selected_columns.clear();
+                                            }
+                                        });
+                                        ui.separator();
+                                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                            for (idx, col_name) in self.available_columns.iter().enumerate() {
+                                                if col_name == "TIMESTAMP" || idx >= self.selected_columns.len() { continue; }
+                                                let mut checked = self.selected_columns[idx];
+                                                if ui.checkbox(&mut checked, col_name).changed() {
+                                                    self.selected_columns[idx] = checked;
+                                                    self.visualizer.selected_columns.clear();
+                                                    for (i, selected) in self.selected_columns.iter().enumerate() {
+                                                        if *selected && i < self.available_columns.len() { self.visualizer.selected_columns.push(self.available_columns[i].clone()); }
                                                     }
                                                 }
                                             }
-                                        }
+                                        });
                                     }
                                 });
-                                
-                                ui.horizontal(|ui| {
-                                    if ui.button("✓ Tout sélectionner").clicked() {
-                                        for selected in self.selected_columns.iter_mut() {
-                                            *selected = true;
-                                        }
-                                        self.visualizer.selected_columns.clear();
-                                        for col_name in &self.available_columns {
-                                            if col_name != "TIMESTAMP" {
-                                                self.visualizer.selected_columns.push(col_name.clone());
-                                            }
-                                        }
-                                    }
-                                    
-                                    if ui.button("✗ Tout désélectionner").clicked() {
-                                        for selected in self.selected_columns.iter_mut() {
-                                            *selected = false;
-                                        }
-                                        self.visualizer.selected_columns.clear();
-                                    }
-                                });
-                            }
+
+                                ui.add_space(8.0);
+                                ui.label(format!("Sélection: {} série(s)", self.visualizer.selected_columns.len()));
+                            });
                         });
-                        
+
                         ui.add_space(10.0);
                         
-                        // Affichage du graphique
-                        if !self.visualizer.selected_columns.is_empty() {
-                            ui.group(|ui| {
-                                ui.heading("📈 Graphique");
-                                ui.separator();
-                                
-                                // Aide pour les contrôles
-                                ui.collapsing("ℹ Contrôles de la souris", |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label("🖱️");
-                                        ui.vertical(|ui| {
-                                            ui.label("Clic gauche + glisser : Déplacer le graphique");
-                                            ui.label("Molette : Zoom vertical");
-                                            ui.label("Shift + Molette : Zoom horizontal");
-                                            ui.label("Ctrl + Molette : Zoom sur les deux axes");
-                                            ui.label("Double-clic : Réinitialiser le zoom");
-                                        });
+                        // Graphe principal
+                        ui.group(|ui| {
+                            ui.heading("📈 Graphique");
+                            ui.separator();
+                            egui::CollapsingHeader::new("ℹ Contrôles de la souris").default_open(true).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("🖱️");
+                                    ui.vertical(|ui| {
+                                        ui.label("Clic gauche + glisser : Déplacer le graphique");
+                                        ui.label("Molette : Zoom vertical");
+                                        ui.label("Shift + Molette : Zoom horizontal");
+                                        ui.label("Ctrl + Molette : Zoom sur les deux axes");
+                                        ui.label("Double-clic : Réinitialiser le zoom");
+                                        ui.separator();
+                                        ui.label("Clic droit + glisser horizontal : Changer l'échelle X");
+                                        ui.label("Clic droit + glisser vertical : Changer l'échelle Y");
                                     });
-                                    ui.separator();
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(255, 193, 7),
-                                        "⚠ Note : Le zoom par sélection de zone n'est pas disponible avec le clic droit."
-                                    );
-                                    ui.label("💡 Utilisez la molette avec Shift/Ctrl pour zoomer précisément.");
+                                });
+                            });
+
+                            // Si comparaison active, utiliser le DF combiné
+                            if self.compare_dirty { self.refresh_compare_df(); self.compare_dirty = false; }
+
+                            // Synchroniser la sélection avec les coches des scénarios, même si l'en-tête est replié
+                            if let Some(dfc) = self.compare_combined_df.as_ref() {
+                                // Source = DF combiné
+                                self.selected_viz_source = Some(dfc.clone());
+                                let cols = dfc.get_column_names();
+                                self.available_columns = cols.iter().map(|s| s.to_string()).collect();
+
+                                // Construire liste choisie
+                                let mut chosen: Vec<String> = Vec::new();
+                                if self.include_current_in_compare {
+                                    if let Some(entry) = self.scenario_selected_cols.get(&usize::MAX) {
+                                        for c in entry { chosen.push(format!("Actuel::{}", c)); }
+                                    }
+                                }
+                                for idx in 0..self.scenarios.len() {
+                                    if let Some(entry) = self.scenario_selected_cols.get(&idx) {
+                                        if !entry.is_empty() {
+                                            let sc_name = self.scenarios[idx].name.clone();
+                                            for c in entry { chosen.push(format!("{}::{}", sc_name, c)); }
+                                        }
+                                    }
+                                }
+
+                                // Appliquer
+                                self.selected_columns = cols.iter().map(|name| chosen.iter().any(|s| s == name)).collect();
+                                self.visualizer.selected_columns = cols
+                                    .iter()
+                                    .filter(|name| **name != "TIMESTAMP" && chosen.iter().any(|s| s == *name))
+                                    .map(|s| s.to_string())
+                                    .collect();
+                            }
+
+                            // Calculer la source à tracer après toute mise à jour
+                            let data_for_plot = self.selected_viz_source.as_ref();
+
+                            if let Some(data) = data_for_plot {
+                                if self.visualizer.selected_columns.is_empty() {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Aucune série sélectionnée. Cochez des colonnes ci-dessus ou utilisez la comparaison de scénarios ci-dessous.");
+                                } else {
+                                    self.visualizer.show_plot(ui, data, "Données");
+                                }
+                            } else {
+                                ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Aucune source sélectionnée");
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
+                        // Panneau comparaison de scénarios (en dessous)
+                        egui::CollapsingHeader::new("🎬 Comparaison de Scénarios").default_open(false).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(300.0);
+                                    egui::CollapsingHeader::new("🎬 Scénarios (Overlay)").default_open(false).show(ui, |ui| {
+                                        ui.checkbox(&mut self.include_current_in_compare, "Inclure le scénario actuel").changed().then(|| { self.compare_dirty = true; });
+                                        ui.add_space(6.0);
+                                        ui.label("Sélectionnez scénarios et colonnes à superposer:");
+
+                                        // Scénario actuel
+                                        if let Some((_name, df)) = self.get_scenario_df(usize::MAX) {
+                                            egui::CollapsingHeader::new("Actuel").default_open(false).show(ui, |ui| {
+                                                let all_cols = Self::list_numeric_columns(&df);
+                                                let entry = self.scenario_selected_cols.entry(usize::MAX).or_insert_with(Vec::new);
+                                                ui.horizontal(|ui| {
+                                                    if ui.button("Tout").clicked() { *entry = all_cols.clone(); self.compare_dirty = true; }
+                                                    if ui.button("Rien").clicked() { entry.clear(); self.compare_dirty = true; }
+                                                });
+                                                for col in &all_cols {
+                                                    let mut checked = entry.contains(col);
+                                                    if ui.checkbox(&mut checked, col).changed() {
+                                                        if checked { if !entry.contains(col) { entry.push(col.clone()); } } else { entry.retain(|c| c != col); }
+                                                        self.compare_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                        }
+
+                                        // Scénarios sauvegardés
+                                        for idx in 0..self.scenarios.len() {
+                                            let scen_name = self.scenarios[idx].name.clone();
+                                            egui::CollapsingHeader::new(scen_name).default_open(false).show(ui, |ui| {
+                                                if let Some((_name, df)) = self.get_scenario_df(idx) {
+                                                    let all_cols = Self::list_numeric_columns(&df);
+                                                    let entry = self.scenario_selected_cols.entry(idx).or_insert_with(Vec::new);
+                                                    ui.horizontal(|ui| {
+                                                        if ui.button("Tout").clicked() { *entry = all_cols.clone(); self.compare_dirty = true; }
+                                                        if ui.button("Rien").clicked() { entry.clear(); self.compare_dirty = true; }
+                                                    });
+                                                    for col in &all_cols {
+                                                        let mut checked = entry.contains(col);
+                                                        if ui.checkbox(&mut checked, col).changed() {
+                                                            if checked { if !entry.contains(col) { entry.push(col.clone()); } } else { entry.retain(|c| c != col); }
+                                                            self.compare_dirty = true;
+                                                        }
+                                                    }
+                                                } else {
+                                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "Aucune donnée associée à ce scénario (export sap_flow introuvable)");
+                                                    ui.label("Astuce: rechargez les scénarios et re-sauvegardez le scénario pour générer le CSV.");
+                                                }
+                                            });
+                                        }
+
+                                        // Lorsque des colonnes sont sélectionnées, construire DF combiné et synchroniser la sélection de séries
+                                        if self.compare_dirty { self.refresh_compare_df(); self.compare_dirty = false; }
+                                        if let Some(ref dfc) = self.compare_combined_df {
+                                            // Source = DF combiné
+                                            self.selected_viz_source = Some(dfc.clone());
+                                            let cols = dfc.get_column_names();
+                                            self.available_columns = cols.iter().map(|s| s.to_string()).collect();
+
+                                            // Construire la liste des noms complets sélectionnés (scénario::col)
+                                            let mut chosen: Vec<String> = Vec::new();
+                                            if self.include_current_in_compare {
+                                                if let Some(entry) = self.scenario_selected_cols.get(&usize::MAX) {
+                                                    for c in entry { chosen.push(format!("Actuel::{}", c)); }
+                                                }
+                                            }
+                                            for idx in 0..self.scenarios.len() {
+                                                if let Some(entry) = self.scenario_selected_cols.get(&idx) {
+                                                    if !entry.is_empty() {
+                                                        let sc_name = self.scenarios[idx].name.clone();
+                                                        for c in entry { chosen.push(format!("{}::{}", sc_name, c)); }
+                                                    }
+                                                }
+                                            }
+
+                                            // Mettre à jour la sélection effective pour le graphe (ne rien sélectionner par défaut si aucun choix)
+                                            self.selected_columns = cols.iter().map(|name| chosen.iter().any(|s| s == name)).collect();
+                                            self.visualizer.selected_columns = cols
+                                                .iter()
+                                                .filter(|name| **name != "TIMESTAMP" && chosen.iter().any(|s| s == *name))
+                                                .map(|s| s.to_string())
+                                                .collect();
+                                        } else {
+                                            // Pas de DF: vider la sélection
+                                            self.visualizer.selected_columns.clear();
+                                        }
+                                    });
                                 });
                                 
-                                ui.add_space(5.0);
+                                ui.separator();
                                 
-                                // Utiliser la source de données sélectionnée par l'utilisateur
-                                if let Some(ref data) = self.selected_viz_source {
-                                    self.visualizer.show_plot(ui, data, "Données");
-                                } else {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(255, 193, 7),
-                                        "⚠ Cliquez sur un bouton de source ci-dessus pour afficher les données"
-                                    );
-                                }
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(300.0);
+                                    ui.heading("🎨 Style & Couleurs");
+                                    ui.separator();
+                                    egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                                        if self.selected_viz_source.is_some() {
+                                            for (i, col) in self.visualizer.selected_columns.clone().iter().enumerate() {
+                                                if col == "TIMESTAMP" { continue; }
+                                                ui.horizontal(|ui| {
+                                                    ui.label(egui::RichText::new(col).small());
+                                                    // Couleur
+                                                    let mut color = self.visualizer.colors.get(col).copied().unwrap_or_else(|| {
+                                                        // fallback palette
+                                                        let palette = vec![
+                                                            egui::Color32::from_rgb(0, 188, 212),
+                                                            egui::Color32::from_rgb(0, 229, 255),
+                                                            egui::Color32::from_rgb(255, 152, 0),
+                                                            egui::Color32::from_rgb(156, 39, 176),
+                                                            egui::Color32::from_rgb(76, 175, 80),
+                                                            egui::Color32::from_rgb(244, 67, 54),
+                                                            egui::Color32::from_rgb(255, 235, 59),
+                                                            egui::Color32::from_rgb(33, 150, 243),
+                                                            egui::Color32::from_rgb(233, 30, 99),
+                                                            egui::Color32::from_rgb(0, 150, 136),
+                                                        ];
+                                                        palette[i % palette.len()]
+                                                    });
+                                                    if egui::color_picker::color_edit_button_srgba(ui, &mut color, egui::color_picker::Alpha::Opaque).changed() {
+                                                        self.visualizer.colors.insert(col.to_string(), color);
+                                                    }
+
+                                                    // Style
+                                                    let mut style = self.visualizer.series_styles.get(col).copied().unwrap_or(crate::visualization::SeriesStyle::Line);
+                                                    egui::ComboBox::from_id_source(format!("style_{}", col))
+                                                        .selected_text(match style { crate::visualization::SeriesStyle::Line => "Ligne", crate::visualization::SeriesStyle::Bar => "Barres", crate::visualization::SeriesStyle::Points => "Pointillé (points)" })
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(&mut style, crate::visualization::SeriesStyle::Line, "Ligne");
+                                                            ui.selectable_value(&mut style, crate::visualization::SeriesStyle::Bar, "Barres");
+                                                            ui.selectable_value(&mut style, crate::visualization::SeriesStyle::Points, "Pointillé (points)");
+                                                        });
+                                                    self.visualizer.series_styles.insert(col.to_string(), style);
+                                                });
+                                            }
+                                        } else {
+                                            ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "Aucune source pour configurer les styles");
+                                        }
+                                    });
+                                });
                             });
-                        } else {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 193, 7),
-                                "⚠ Sélectionnez au moins une colonne à visualiser"
-                            );
-                        }
+                        });
                     });
                 }
                 AppTab::Cleaning => {
@@ -1577,31 +2372,44 @@ impl eframe::App for TTDProcessApp {
                             ui.group(|ui| {
                                 ui.heading("📋 Sélection des Colonnes");
                                 ui.separator();
-                                
-                                // Initialiser cleaning_columns si nécessaire
                                 if self.cleaning_columns.len() != self.available_columns.len() {
                                     self.cleaning_columns = vec![false; self.available_columns.len()];
                                 }
-                                
-                                ui.horizontal_wrapped(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Rechercher:");
+                                    ui.text_edit_singleline(&mut self.cleaning_search);
+                                    ui.checkbox(&mut self.cleaning_show_selected_only, "Afficher sélectionnées");
+                                });
+                                let search = self.cleaning_search.to_lowercase();
+                                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                                     for (idx, col_name) in self.available_columns.iter().enumerate() {
-                                        if col_name != "TIMESTAMP" && idx < self.cleaning_columns.len() {
-                                            ui.checkbox(&mut self.cleaning_columns[idx], col_name);
-                                        }
+                                        if col_name == "TIMESTAMP" { continue; }
+                                        if idx >= self.cleaning_columns.len() { continue; }
+                                        if !search.is_empty() && !col_name.to_lowercase().contains(&search) { continue; }
+                                        if self.cleaning_show_selected_only && !self.cleaning_columns[idx] { continue; }
+                                        ui.checkbox(&mut self.cleaning_columns[idx], col_name);
                                     }
                                 });
-                                
-                                ui.add_space(5.0);
                                 ui.horizontal(|ui| {
-                                    if ui.button("✓ Tout sélectionner").clicked() {
+                                    if ui.button("✓ Tout (affichées)").clicked() {
                                         for (idx, col_name) in self.available_columns.iter().enumerate() {
-                                            if col_name != "TIMESTAMP" {
-                                                self.cleaning_columns[idx] = true;
+                                            if col_name == "TIMESTAMP" || idx >= self.cleaning_columns.len() { continue; }
+                                            if self.cleaning_show_selected_only {
+                                                if !self.cleaning_columns[idx] { continue; }
                                             }
+                                            if !search.is_empty() && !col_name.to_lowercase().contains(&search) { continue; }
+                                            self.cleaning_columns[idx] = true;
                                         }
                                     }
-                                    if ui.button("✗ Tout désélectionner").clicked() {
-                                        self.cleaning_columns = vec![false; self.available_columns.len()];
+                                    if ui.button("✗ Aucune (affichées)").clicked() {
+                                        for (idx, col_name) in self.available_columns.iter().enumerate() {
+                                            if col_name == "TIMESTAMP" || idx >= self.cleaning_columns.len() { continue; }
+                                            if self.cleaning_show_selected_only {
+                                                if !self.cleaning_columns[idx] { continue; }
+                                            }
+                                            if !search.is_empty() && !col_name.to_lowercase().contains(&search) { continue; }
+                                            self.cleaning_columns[idx] = false;
+                                        }
                                     }
                                 });
                             });
@@ -1637,17 +2445,6 @@ impl eframe::App for TTDProcessApp {
                                     }
                                     if ui.selectable_label(matches!(self.cleaning_method, CleaningMethod::ForwardFill), "➡️ Forward Fill").clicked() {
                                         self.cleaning_method = CleaningMethod::ForwardFill;
-                                    }
-                                });
-                                
-                                ui.add_space(5.0);
-                                ui.label("Lissage:");
-                                ui.horizontal(|ui| {
-                                    if ui.selectable_label(matches!(self.cleaning_method, CleaningMethod::MovingAverage), "📊 Moyenne Mobile").clicked() {
-                                        self.cleaning_method = CleaningMethod::MovingAverage;
-                                    }
-                                    if ui.selectable_label(matches!(self.cleaning_method, CleaningMethod::SavitzkyGolay), "🎯 Savitzky-Golay").clicked() {
-                                        self.cleaning_method = CleaningMethod::SavitzkyGolay;
                                     }
                                 });
                             });
@@ -1691,8 +2488,6 @@ impl eframe::App for TTDProcessApp {
                                     CleaningMethod::LinearInterpolation => "Interpolation Linéaire: Remplit les valeurs manquantes par interpolation linéaire entre les points connus.",
                                     CleaningMethod::SplineInterpolation => "Interpolation Spline: Utilise des splines cubiques pour un remplissage plus lisse.",
                                     CleaningMethod::ForwardFill => "Forward Fill: Propage la dernière valeur valide vers l'avant.",
-                                    CleaningMethod::MovingAverage => "Moyenne Mobile: Lisse les données en calculant la moyenne sur une fenêtre glissante.",
-                                    CleaningMethod::SavitzkyGolay => "Savitzky-Golay: Filtre polynomial qui préserve mieux les pics et les tendances.",
                                     CleaningMethod::IsolationForest => "Isolation Forest: Algorithme d'apprentissage non supervisé pour détecter les anomalies.",
                                     CleaningMethod::LSTM => "LSTM: Réseau de neurones récurrent pour prédire et corriger les valeurs anormales.",
                                     CleaningMethod::AutoEncoder => "AutoEncoder: Réseau de neurones pour apprendre la distribution normale et détecter les anomalies.",
@@ -1831,6 +2626,7 @@ impl eframe::App for TTDProcessApp {
                                                                 
                                                                 // Tableau comparatif
                                                                 use egui_extras::{TableBuilder, Column};
+                                                                ui.push_id(format!("clean_stats_table_{}", col_name), |ui| {
                                                                 TableBuilder::new(ui)
                                                                     .column(Column::auto())
                                                                     .column(Column::remainder())
@@ -1867,6 +2663,7 @@ impl eframe::App for TTDProcessApp {
                                                                             row.col(|ui| { ui.label(format!("{:.4}", clean_max)); });
                                                                         });
                                                                     });
+                                                                });
                                                             });
                                                             
                                                             ui.add_space(5.0);
@@ -1878,83 +2675,57 @@ impl eframe::App for TTDProcessApp {
                                         
                                         ui.add_space(10.0);
                                         
-                                        // Afficher un graphique pour chaque colonne nettoyée
+                                        // Afficher un graphique interactif (mêmes interactions que Visualisation)
                                         for col_name in &cleaned_cols {
                                             let cleaned_clone = cleaned.clone();
                                             ui.group(|ui| {
                                                 ui.heading(format!("📈 {}", col_name));
                                                 ui.separator();
-                                                
-                                                // Créer un graphique comparatif
+
                                                 if let Some(original) = &self.data {
-                                                    use egui_plot::{Line, Plot, PlotPoints};
-                                                    
-                                                    // Extraire les timestamps
-                                                    if let Ok(ts_col) = original.column("TIMESTAMP") {
-                                                        if let Ok(ts_values) = ts_col.datetime() {
-                                                            let timestamps: Vec<f64> = ts_values
-                                                                .into_iter()
-                                                                .enumerate()
-                                                                .filter_map(|(i, ts)| {
-                                                                    ts.map(|_t| i as f64)
-                                                                })
-                                                                .collect();
-                                                            
-                                                            // Extraire les valeurs originales
-                                                            if let Ok(orig_col) = original.column(col_name) {
-                                                                if let Ok(orig_values) = orig_col.f64() {
-                                                                    let orig_points: PlotPoints = timestamps
-                                                                        .iter()
-                                                                        .zip(orig_values.into_iter())
-                                                                        .filter_map(|(x, y)| {
-                                                                            y.map(|val| [*x, val])
-                                                                        })
-                                                                        .collect();
-                                                                    
-                                                                    // Extraire les valeurs nettoyées
-                                                                    if let Ok(clean_col) = cleaned_clone.column(col_name) {
-                                                                        if let Ok(clean_values) = clean_col.f64() {
-                                                                            let clean_points: PlotPoints = timestamps
-                                                                                .iter()
-                                                                                .zip(clean_values.into_iter())
-                                                                                .filter_map(|(x, y)| {
-                                                                                    y.map(|val| [*x, val])
-                                                                                })
-                                                                                .collect();
-                                                                            
-                                                                            // Afficher le graphique
-                                                                            Plot::new(format!("cleaning_plot_{}", col_name))
-                                                                                .height(450.0)
-                                                                                .legend(egui_plot::Legend::default())
-                                                                                .show(ui, |plot_ui| {
-                                                                                    plot_ui.line(
-                                                                                        Line::new(orig_points)
-                                                                                            .color(egui::Color32::from_rgb(255, 100, 100))
-                                                                                            .name("Avant")
-                                                                                            .width(1.5)
-                                                                                    );
-                                                                                    plot_ui.line(
-                                                                                        Line::new(clean_points)
-                                                                                            .color(egui::Color32::from_rgb(100, 255, 100))
-                                                                                            .name("Après")
-                                                                                            .width(1.5)
-                                                                                    );
-                                                                                });
+                                                    use polars::prelude::*;
+                                                    // Construire deux sous-DF alignés sur TIMESTAMP
+                                                    if let Ok(mut orig_sub) = original.select(["TIMESTAMP", col_name]) {
+                                                        let _ = orig_sub.rename(col_name, "Avant");
+                                                        if let Ok(mut clean_sub) = cleaned_clone.select(["TIMESTAMP", col_name]) {
+                                                            let _ = clean_sub.rename(col_name, "Après");
+                                                            // Normaliser TIMESTAMP en Datetime(µs)
+                                                            for dfm in [&mut orig_sub, &mut clean_sub] {
+                                                                if let Ok(tsc) = dfm.column("TIMESTAMP") {
+                                                                    if matches!(tsc.dtype(), DataType::Int64) {
+                                                                        if let Ok(c) = tsc.cast(&DataType::Datetime(TimeUnit::Microseconds, None)) {
+                                                                            let _ = dfm.with_column(c);
                                                                         }
                                                                     }
                                                                 }
                                                             }
+                                                            // Jointure (Left) sur TIMESTAMP pour aligner Avant/Après (compatible Polars 0.41)
+                                                            if let Ok(mut joined) = orig_sub.join(&clean_sub, ["TIMESTAMP"], ["TIMESTAMP"], JoinArgs::new(JoinType::Left)) {
+                                                                // S'assurer que 'Avant' et 'Après' sont en Float64
+                                                                for cname in ["Avant", "Après"] {
+                                                                    if let Ok(c) = joined.column(cname) {
+                                                                        if c.dtype() != &DataType::Float64 {
+                                                                            if let Ok(cc) = c.cast(&DataType::Float64) { let _ = joined.with_column(cc); }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                // Utiliser un visualiseur local pour éviter les interférences d'état
+                                                                let mut local_viz = crate::visualization::DataVisualizer::new();
+                                                                local_viz.selected_columns = vec!["Avant".to_string(), "Après".to_string()];
+                                                                local_viz.colors.insert("Avant".to_string(), egui::Color32::from_rgb(255, 100, 100));
+                                                                local_viz.colors.insert("Après".to_string(), egui::Color32::from_rgb(100, 255, 100));
+                                                                let _ = local_viz.show_plot(ui, &joined, &format!("Comparaison {}", col_name));
+                                                            }
                                                         }
                                                     }
                                                 }
-                                                
+
                                                 ui.add_space(5.0);
                                                 ui.horizontal(|ui| {
                                                     ui.colored_label(egui::Color32::from_rgb(255, 100, 100), "● Avant");
                                                     ui.colored_label(egui::Color32::from_rgb(100, 255, 100), "● Après");
                                                 });
                                             });
-                                            
                                             ui.add_space(5.0);
                                         }
                                         
@@ -2025,7 +2796,31 @@ impl eframe::App for TTDProcessApp {
                         
                         ui.separator();
                         ui.add_space(10.0);
-                        
+
+                        if self.has_background_task {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                let msg = if self.progress_message.is_empty() {
+                                    "Calcul en cours...".to_string()
+                                } else {
+                                    self.progress_message.clone()
+                                };
+                                ui.label(msg);
+                            });
+                            ui.add_space(10.0);
+                        }
+
+                        // Afficher la durée du dernier calcul
+                        if let Some(dur) = self.last_task_duration {
+                            let ms = dur.as_millis();
+                            if ms >= 1000 {
+                                ui.label(format!("⏱ Dernier calcul: {:.2}s", ms as f64 / 1000.0));
+                            } else {
+                                ui.label(format!("⏱ Dernier calcul: {} ms", ms));
+                            }
+                            ui.add_space(8.0);
+                        }
+
                         // Contenu de l'onglet actif
                         match self.current_calc_step {
                             crate::types::CalcStep::Tslope => {
@@ -2033,10 +2828,13 @@ impl eframe::App for TTDProcessApp {
                                 ui.label("Calcule la pente de température entre les mesures (fenêtres de 30 min)");
                                 ui.add_space(10.0);
                                 
-                                if ui.button("🔄 Calculer Tslope").clicked() {
+                                if ui.button("🔄 Calculer Tslope").clicked() && !self.has_background_task {
                                     if let Some(data) = self.data.clone() {
                                         self.is_loading = true;
+                                        self.has_background_task = true;
                                         self.progress_message = "Calcul Tslope...".to_string();
+                                        self.task_start = Some(Instant::now());
+                                        self.last_task_duration = None;
                                         let sender = self.data_sender.clone();
                                         thread::spawn(move || {
                                             match calculations::calculate_tslope(&data) {
@@ -2061,10 +2859,13 @@ impl eframe::App for TTDProcessApp {
                                 
                                 let enabled = self.results.tslope.is_some();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    if ui.button("🔄 Calculer Baseline").clicked() {
+                                    if ui.button("🔄 Calculer Baseline").clicked() && !self.has_background_task {
                                         if let (Some(data), Some(tslope)) = (self.data.clone(), self.results.tslope.clone()) {
                                             self.is_loading = true;
+                                            self.has_background_task = true;
                                             self.progress_message = "Calcul Baseline...".to_string();
+                                            self.task_start = Some(Instant::now());
+                                            self.last_task_duration = None;
                                             let sender = self.data_sender.clone();
                                             let pattern = self.config.pattern.clone();
                                             thread::spawn(move || {
@@ -2095,10 +2896,13 @@ impl eframe::App for TTDProcessApp {
                                 
                                 let enabled = self.results.baseline.is_some();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    if ui.button("🔄 Calculer Delta-T").clicked() {
+                                    if ui.button("🔄 Calculer Delta-T").clicked() && !self.has_background_task {
                                         if let (Some(data), Some(baseline)) = (self.data.clone(), self.results.baseline.clone()) {
                                             self.is_loading = true;
+                                            self.has_background_task = true;
                                             self.progress_message = "Calcul Delta-T...".to_string();
+                                            self.task_start = Some(Instant::now());
+                                            self.last_task_duration = None;
                                             let sender = self.data_sender.clone();
                                             thread::spawn(move || {
                                                 match calculations::calculate_delta_t(&data, &baseline) {
@@ -2128,10 +2932,13 @@ impl eframe::App for TTDProcessApp {
                                 
                                 let enabled = self.results.delta_t.is_some();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    if ui.button("🔄 Calculer T600").clicked() {
+                                    if ui.button("🔄 Calculer T600").clicked() && !self.has_background_task {
                                         if let Some(delta_t) = self.results.delta_t.clone() {
                                             self.is_loading = true;
+                                            self.has_background_task = true;
                                             self.progress_message = "Calcul T600...".to_string();
+                                            self.task_start = Some(Instant::now());
+                                            self.last_task_duration = None;
                                             let sender = self.data_sender.clone();
                                             let pattern = self.config.pattern.clone();
                                             thread::spawn(move || {
@@ -2210,23 +3017,61 @@ impl eframe::App for TTDProcessApp {
                                             ui.label("VPD:");
                                             ui.add(egui::DragValue::new(vpd_threshold).speed(0.01).range(0.0..=1.0));
                                             ui.label("PAR:");
-                                            ui.add(egui::DragValue::new(par_threshold).speed(0.1).range(0.0..=100.0));
+                                            ui.add(egui::DragValue::new(par_threshold).speed(0.01).range(0.0..=5000.0));
                                         }
                                     }
                                 });
+
+                                if matches!(self.sap_flow_params.tm_method, crate::types::TmMethod::VpdPar { .. }) {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("📥 Importer VPD/PAR").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new().add_filter("Excel", &["xlsx", "xls"]).pick_file() {
+                                                let p = path.display().to_string();
+                                                match crate::data_loader::load_excel_file(&p, None, 0, 0, 0, 0) {
+                                                    Ok(df) => {
+                                                        self.env_vpd_par = Some(df);
+                                                        self.env_file_path = p;
+                                                        self.add_log(LogLevel::Success, "Fichier VPD/PAR importé".to_string());
+                                                    }
+                                                    Err(e) => self.add_log(LogLevel::Error, format!("Erreur import VPD/PAR: {}", e)),
+                                                }
+                                            }
+                                        }
+                                        if self.env_vpd_par.is_some() {
+                                            ui.colored_label(egui::Color32::from_rgb(76, 175, 80), "VPD/PAR chargé");
+                                        } else {
+                                            ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "Aucun VPD/PAR chargé");
+                                        }
+                                    });
+                                }
                                 
                                 ui.add_space(10.0);
                                 
                                 let enabled = self.results.t600.is_some();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    if ui.button("🔄 Calculer Tm").clicked() {
+                                    if ui.button("🔄 Calculer Tm").clicked() && !self.has_background_task {
                                         if let Some(t600) = self.results.t600.clone() {
-                                            let method = self.sap_flow_params.tm_method;
+                                            let method = self.sap_flow_params.tm_method.clone();
                                             self.is_loading = true;
+                                            self.has_background_task = true;
                                             self.progress_message = "Calcul Tm...".to_string();
+                                            self.task_start = Some(Instant::now());
+                                            self.last_task_duration = None;
                                             let sender = self.data_sender.clone();
+                                            let env = self.env_vpd_par.clone();
                                             thread::spawn(move || {
-                                                match calculations::calculate_tm(&t600, method) {
+                                                let res = match method {
+                                                    crate::types::TmMethod::VpdPar { vpd_threshold, par_threshold } => {
+                                                        if let Some(env_df) = env {
+                                                            calculations::calculate_tm_vpd_par(&t600, &env_df, vpd_threshold, par_threshold)
+                                                        } else {
+                                                            Err(anyhow::anyhow!("VPD/PAR non chargé. Importez un fichier VPD/PAR."))
+                                                        }
+                                                    }
+                                                    m => calculations::calculate_tm(&t600, m),
+                                                };
+                                                match res {
                                                     Ok(df) => { let _ = sender.send(AsyncEvent::TmDone(df)); }
                                                     Err(e) => { let _ = sender.send(AsyncEvent::Error(format!("Erreur Tm: {}", e))); }
                                                 }
@@ -2253,10 +3098,13 @@ impl eframe::App for TTDProcessApp {
                                 
                                 let enabled = self.results.tm.is_some() && self.results.t600.is_some();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    if ui.button("🔄 Calculer sTm").clicked() {
+                                    if ui.button("🔄 Calculer sTm").clicked() && !self.has_background_task {
                                         if let (Some(tm), Some(t600)) = (self.results.tm.clone(), self.results.t600.clone()) {
                                             self.is_loading = true;
+                                            self.has_background_task = true;
                                             self.progress_message = "Calcul sTm...".to_string();
+                                            self.task_start = Some(Instant::now());
+                                            self.last_task_duration = None;
                                             let sender = self.data_sender.clone();
                                             thread::spawn(move || {
                                                 match calculations::calculate_stm(&tm, &t600) {
@@ -2286,10 +3134,13 @@ impl eframe::App for TTDProcessApp {
                                 
                                 let enabled = self.results.tm.is_some() && self.results.stm.is_some();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    if ui.button("🔄 Calculer Tmi").clicked() {
+                                    if ui.button("🔄 Calculer Tmi").clicked() && !self.has_background_task {
                                         if let (Some(tm), Some(stm), Some(t600)) = (self.results.tm.clone(), self.results.stm.clone(), self.results.t600.clone()) {
                                             self.is_loading = true;
+                                            self.has_background_task = true;
                                             self.progress_message = "Calcul Tmi...".to_string();
+                                            self.task_start = Some(Instant::now());
+                                            self.last_task_duration = None;
                                             let sender = self.data_sender.clone();
                                             thread::spawn(move || {
                                                 match calculations::calculate_tmi(&tm, &stm, &t600) {
@@ -2317,12 +3168,15 @@ impl eframe::App for TTDProcessApp {
                                 ui.label("Calcule K = (Tmi - T600) / T600");
                                 ui.add_space(10.0);
                                 
-                                let enabled = self.results.tmi.is_some();
+                                let enabled = self.results.tmi.is_some() && self.results.t600.is_some();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    if ui.button("🔄 Calculer K").clicked() {
+                                    if ui.button("🔄 Calculer K").clicked() && !self.has_background_task {
                                         if let (Some(tmi), Some(t600)) = (self.results.tmi.clone(), self.results.t600.clone()) {
                                             self.is_loading = true;
+                                            self.has_background_task = true;
                                             self.progress_message = "Calcul K...".to_string();
+                                            self.task_start = Some(Instant::now());
+                                            self.last_task_duration = None;
                                             let sender = self.data_sender.clone();
                                             thread::spawn(move || {
                                                 match calculations::calculate_k(&tmi, &t600) {
@@ -2335,7 +3189,7 @@ impl eframe::App for TTDProcessApp {
                                 });
                                 
                                 if !enabled {
-                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord Tmi");
+                                    ui.colored_label(egui::Color32::from_rgb(255, 193, 7), "⚠ Calculez d'abord Tmi et T600");
                                 }
                                 
                                 if let Some(ref df) = self.results.k {
@@ -2361,12 +3215,15 @@ impl eframe::App for TTDProcessApp {
                                 
                                 let enabled = self.results.k.is_some();
                                 ui.add_enabled_ui(enabled, |ui| {
-                                    if ui.button("🔄 Calculer Flux de Sève").clicked() {
+                                    if ui.button("🔄 Calculer Flux de Sève").clicked() && !self.has_background_task {
                                         if let Some(k) = self.results.k.clone() {
                                             let alpha = self.sap_flow_params.alpha;
                                             let beta = self.sap_flow_params.beta;
                                             self.is_loading = true;
+                                            self.has_background_task = true;
                                             self.progress_message = "Calcul Flux de Sève...".to_string();
+                                            self.task_start = Some(Instant::now());
+                                            self.last_task_duration = None;
                                             let sender = self.data_sender.clone();
                                             thread::spawn(move || {
                                                 match calculations::calculate_sapflow_granier(&k, alpha, beta) {
@@ -2394,17 +3251,94 @@ impl eframe::App for TTDProcessApp {
                         ui.add_space(20.0);
                         ui.separator();
                         
+                        // Outils Calculs
+                        ui.horizontal(|ui| {
+                            if ui.button("♻ Réinitialiser l'étape").clicked() { let step = self.current_calc_step.clone(); self.reset_from_step(step); }
+                            if ui.button("🗑 Réinitialiser tout").clicked() { self.reset_all_results(); }
+                        });
+                        ui.add_space(6.0);
+
                         // Bouton tout calculer
-                        if ui.button("⚡ Tout Calculer (1→9)").clicked() {
-                            self.calculate_tslope();
-                            self.calculate_baseline();
-                            self.calculate_delta_t();
-                            self.calculate_t600();
-                            self.calculate_tm();
-                            self.calculate_stm();
-                            self.calculate_tmi();
-                            self.calculate_k();
-                            self.calculate_sap_flow();
+                        if ui.button("⚡ Tout Calculer (1→9)").clicked() && !self.has_background_task {
+                            self.is_loading = true;
+                            self.has_background_task = true;
+                            self.progress_message = "Calculs en cours...".to_string();
+                            self.task_start = Some(Instant::now());
+                            self.last_task_duration = None;
+                            let sender = self.data_sender.clone();
+                            let data = self.data.clone();
+                            let pattern = self.config.pattern.clone();
+                            let tm_method = self.sap_flow_params.tm_method;
+                            let alpha = self.sap_flow_params.alpha;
+                            let beta = self.sap_flow_params.beta;
+                            let env = self.env_vpd_par.clone();
+                            thread::spawn(move || {
+                                let mut results = CalculationResults::default();
+                                if let Some(data) = data {
+                                    // 1) Tslope
+                                    if let Ok(df) = calculations::calculate_tslope(&data) {
+                                        results.tslope = Some(df);
+                                    }
+                                    // 2) Baseline
+                                    if let Some(ref tslope) = results.tslope {
+                                        if let Ok(df) = calculations::calculate_baseline(&data, tslope, &pattern) {
+                                            results.baseline = Some(df);
+                                        }
+                                    }
+                                    // 3) Delta-T
+                                    if let Some(ref baseline) = results.baseline {
+                                        if let Ok(df) = calculations::calculate_delta_t(&data, baseline) {
+                                            results.delta_t = Some(df);
+                                        }
+                                    }
+                                    // 4) T600
+                                    if let Some(ref delta_t) = results.delta_t {
+                                        if let Ok(df) = calculations::create_t600_dataframe(delta_t, &pattern) {
+                                            results.t600 = Some(df);
+                                        }
+                                    }
+                                    // 5) Tm
+                                    if let Some(ref t600) = results.t600 {
+                                        let tm_res = match tm_method {
+                                            crate::types::TmMethod::VpdPar { vpd_threshold, par_threshold } => {
+                                                if let Some(ref env_df) = env {
+                                                    calculations::calculate_tm_vpd_par(t600, env_df, vpd_threshold, par_threshold)
+                                                } else {
+                                                    let _ = sender.send(AsyncEvent::Log(LogLevel::Warning, "VPD/PAR non chargé: Tm(VPD/PAR) ignoré".to_string()));
+                                                    Err(anyhow::anyhow!("VPD/PAR manquant"))
+                                                }
+                                            }
+                                            m => calculations::calculate_tm(t600, m),
+                                        };
+                                        if let Ok(df) = tm_res { results.tm = Some(df); }
+                                    }
+                                    // 6) sTm
+                                    if let (Some(ref tm), Some(ref t600)) = (results.tm.as_ref(), results.t600.as_ref()) {
+                                        if let Ok(df) = calculations::calculate_stm(tm, t600) {
+                                            results.stm = Some(df);
+                                        }
+                                    }
+                                    // 7) Tmi
+                                    if let (Some(ref tm), Some(ref stm), Some(ref t600)) = (results.tm.as_ref(), results.stm.as_ref(), results.t600.as_ref()) {
+                                        if let Ok(df) = calculations::calculate_tmi(tm, stm, t600) {
+                                            results.tmi = Some(df);
+                                        }
+                                    }
+                                    // 8) K
+                                    if let (Some(ref tmi), Some(ref t600)) = (results.tmi.as_ref(), results.t600.as_ref()) {
+                                        if let Ok(df) = calculations::calculate_k(tmi, t600) {
+                                            results.k = Some(df);
+                                        }
+                                    }
+                                    // 9) SapFlow (Granier)
+                                    if let Some(ref k) = results.k {
+                                        if let Ok(df) = calculations::calculate_sapflow_granier(k, alpha, beta) {
+                                            results.sap_flow = Some(df);
+                                        }
+                                    }
+                                }
+                                let _ = sender.send(AsyncEvent::AllCalculationsDone(results));
+                            });
                         }
                     });
                 }
@@ -2433,6 +3367,23 @@ impl eframe::App for TTDProcessApp {
                                         ui.selectable_value(&mut self.agg_period_ui, crate::types::AggregationPeriod::Yearly, "Annuel");
                                     });
                             });
+
+                            ui.horizontal(|ui| {
+                                ui.label("Opération:");
+                                egui::ComboBox::from_id_source("agg_operation_combo")
+                                    .selected_text(match self.agg_operation {
+                                        crate::types::AggregationOperation::Mean => "Moyenne",
+                                        crate::types::AggregationOperation::Sum => "Somme",
+                                        crate::types::AggregationOperation::Min => "Minimum",
+                                        crate::types::AggregationOperation::Max => "Maximum",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.agg_operation, crate::types::AggregationOperation::Mean, "Moyenne");
+                                        ui.selectable_value(&mut self.agg_operation, crate::types::AggregationOperation::Sum, "Somme");
+                                        ui.selectable_value(&mut self.agg_operation, crate::types::AggregationOperation::Min, "Minimum");
+                                        ui.selectable_value(&mut self.agg_operation, crate::types::AggregationOperation::Max, "Maximum");
+                                    });
+                            });
                             
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut self.agg_use_custom, "Fenêtre personnalisée (heures)");
@@ -2444,11 +3395,17 @@ impl eframe::App for TTDProcessApp {
                             ui.add_space(6.0);
                             let can_calc = self.results.sap_flow.is_some();
                             ui.add_enabled_ui(can_calc, |ui| {
-                                if ui.button("🔄 Calculer le cumul").clicked() {
+                                if ui.button("🔄 Calculer l'agrégation").clicked() {
                                     if let Some(ref sap) = self.results.sap_flow {
-                                        self.agg_result = Self::compute_cumulative(sap, if self.agg_use_custom { None } else { Some(self.agg_period_ui.clone()) }, self.agg_custom_hours).ok();
+                                        let period = if self.agg_use_custom { None } else { Some(self.agg_period_ui.clone()) };
+                                        self.agg_result = Self::compute_aggregation(
+                                            sap,
+                                            period,
+                                            self.agg_custom_hours,
+                                            self.agg_operation.clone(),
+                                        ).ok();
                                         if self.agg_result.is_some() {
-                                            self.add_log(LogLevel::Success, "Agrégation cumulée calculée".to_string());
+                                            self.add_log(LogLevel::Success, "Agrégation calculée".to_string());
                                         } else {
                                             self.add_log(LogLevel::Error, "Échec du calcul d'agrégation".to_string());
                                         }
@@ -2462,7 +3419,13 @@ impl eframe::App for TTDProcessApp {
                         
                         ui.add_space(10.0);
                         ui.group(|ui| {
-                            ui.heading("📋 Résultat (Ju cumul en l·dm⁻²)");
+                            let operation_label = match self.agg_operation {
+                                crate::types::AggregationOperation::Mean => "Moyenne",
+                                crate::types::AggregationOperation::Sum => "Somme",
+                                crate::types::AggregationOperation::Min => "Minimum",
+                                crate::types::AggregationOperation::Max => "Maximum",
+                            };
+                            ui.heading(format!("📋 Résultat ({} Ju en l·dm⁻²)", operation_label));
                             ui.separator();
                             if let Some(ref df) = self.agg_result {
                                 self.show_dataframe_preview(ui, df, "Agrégations Ju cumulées (l·dm⁻²)");
@@ -2471,138 +3434,164 @@ impl eframe::App for TTDProcessApp {
                                 ui.separator();
                                 ui.horizontal(|ui| {
                                     ui.heading("📈 Visualisation du Ju cumulé (l·dm⁻²) par période");
-                                });
-                                // Liste de sélection multiple (TOTAL + colonnes) — vide = ne rien afficher
-                                egui::CollapsingHeader::new("Sélection des séries à afficher")
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        let mut items: Vec<String> = df
-                                            .get_column_names()
-                                            .into_iter()
-                                            .filter(|name| *name != "PERIOD")
-                                            .map(|s| s.to_string())
-                                            .collect();
-                                        items.sort();
-                                        items.insert(0, "TOTAL".to_string());
-
-                                        ui.horizontal(|ui| {
-                                            if ui.button("Tout").clicked() {
-                                                self.agg_plot_columns = items.clone();
-                                            }
-                                            if ui.button("Aucun").clicked() {
-                                                self.agg_plot_columns.clear();
+                                    ui.add_space(10.0);
+                                    // Sélecteur de colonne à tracer
+                                    let mut items: Vec<String> = df
+                                        .get_column_names()
+                                        .into_iter()
+                                        .filter(|name| *name != "PERIOD")
+                                        .map(|s| s.to_string())
+                                        .collect();
+                                    items.sort();
+                                    items.insert(0, "TOTAL".to_string());
+                                    egui::ComboBox::from_id_source("agg_plot_series")
+                                        .selected_text(self.agg_plot_column.clone())
+                                        .show_ui(ui, |ui| {
+                                            for it in &items {
+                                                ui.selectable_value(&mut self.agg_plot_column, it.clone(), it);
                                             }
                                         });
-                                        ui.separator();
-                                        for name in items {
-                                            let mut checked = self.agg_plot_columns.contains(&name);
-                                            if ui.checkbox(&mut checked, &name).changed() {
-                                                if checked {
-                                                    if !self.agg_plot_columns.contains(&name) {
-                                                        self.agg_plot_columns.push(name.clone());
-                                                    }
-                                                } else {
-                                                    self.agg_plot_columns.retain(|s| s != &name);
-                                                }
-                                            }
-                                        }
-                                    });
+                                    
+                                    ui.add_space(10.0);
+                                    ui.label("Type:");
+                                    egui::ComboBox::from_id_source("agg_chart_type")
+                                        .selected_text(match self.agg_chart_type {
+                                            AggChartType::Line => "📈 Ligne",
+                                            AggChartType::Bar => "📊 Barres",
+                                            AggChartType::Points => "⚫ Points",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.agg_chart_type, AggChartType::Line, "📈 Ligne");
+                                            ui.selectable_value(&mut self.agg_chart_type, AggChartType::Bar, "📊 Barres");
+                                            ui.selectable_value(&mut self.agg_chart_type, AggChartType::Points, "⚫ Points");
+                                        });
+                                });
 
-                                // Construire et tracer les séries sélectionnées; si aucune sélection, n'affiche rien
+                                // Construire la série à tracer (TOTAL ou une colonne choisie)
                                 if let Ok(period_series) = df.column("PERIOD") {
-                                    if self.agg_plot_columns.is_empty() {
-                                        ui.colored_label(egui::Color32::from_rgb(100, 200, 255), "Sélectionnez au moins une série pour afficher le graphe.");
-                                    } else {
-                                        let labels: Vec<String> = (0..df.height())
-                                            .map(|row| period_series.get(row).map(|v| v.to_string()).unwrap_or_else(|_| "NA".to_string()))
-                                            .collect();
+                                    let mut series_vals: Vec<f64> = Vec::new();
+                                    let mut labels: Vec<String> = Vec::new();
 
-                                        // Préparer colonnes numériques
-                                        let col_names: Vec<&str> = df.get_column_names();
-                                        let value_cols: Vec<usize> = col_names
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(_, &name)| name != "PERIOD")
-                                            .filter(|(i, _)| df.get_columns()[*i].dtype() == &polars::prelude::DataType::Float64)
-                                            .map(|(i, _)| i)
-                                            .collect();
+                                    // Préparer les colonnes numériques disponibles
+                                    let col_names: Vec<&str> = df.get_column_names();
+                                    let value_cols: Vec<usize> = col_names
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, &name)| name != "PERIOD")
+                                        .filter(|(i, _)| df.get_columns()[*i].dtype() == &polars::prelude::DataType::Float64)
+                                        .map(|(i, _)| i)
+                                        .collect();
 
-                                        // Calcule max pour l'échelle sur toutes les séries sélectionnées
-                                        let mut global_max = 0.0_f64;
-                                        let mut series_data: Vec<(String, Vec<f64>)> = Vec::new();
+                                    // Si une colonne spécifique est choisie, trouver son index
+                                    let chosen_idx: Option<usize> = if self.agg_plot_column != "TOTAL" {
+                                        col_names.iter().position(|&n| n == self.agg_plot_column)
+                                    } else { None };
 
-                                        for sel in &self.agg_plot_columns {
-                                            let vals: Vec<f64> = if sel == "TOTAL" {
-                                                (0..df.height()).map(|row| {
-                                                    let mut sum = 0.0;
-                                                    for &ci in &value_cols {
-                                                        if let Ok(col) = df.get_columns()[ci].f64() {
-                                                            if let Some(v) = col.get(row) { sum += v; }
-                                                        }
-                                                    }
-                                                    sum
-                                                }).collect()
-                                            } else {
-                                                if let Some(ci) = col_names.iter().position(|&n| n == sel) {
-                                                    if let Ok(col) = df.get_columns()[ci].f64() {
-                                                        (0..df.height()).map(|row| col.get(row).unwrap_or(0.0)).collect()
-                                                    } else { vec![0.0; df.height()] }
-                                                } else { vec![0.0; df.height()] }
-                                            };
-                                            if let Some(m) = vals.iter().cloned().fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v)))) {
-                                                if m > global_max { global_max = m; }
-                                            }
-                                            series_data.push((sel.clone(), vals));
-                                        }
+                                    for row in 0..df.height() {
+                                        // Label de période
+                                        let label = period_series.get(row).map(|v| v.to_string()).unwrap_or_else(|_| "NA".to_string());
+                                        labels.push(label);
 
-                                        let (scale, suffix) = if global_max >= 1_000_000_000.0 {
-                                            (1_000_000_000.0, "G")
-                                        } else if global_max >= 1_000_000.0 {
-                                            (1_000_000.0, "M")
-                                        } else if global_max >= 1_000.0 {
-                                            (1_000.0, "k")
+                                        let v = if let Some(ci) = chosen_idx {
+                                            // Valeur d'une seule colonne
+                                            if let Ok(vals) = df.get_columns()[ci].f64() {
+                                                vals.get(row).unwrap_or(0.0)
+                                            } else { 0.0 }
                                         } else {
-                                            (1.0, "")
-                                        };
-
-                                        let y_label = format!("Ju cumulé ({}l·dm⁻²)", if suffix.is_empty() { "" } else { suffix });
-
-                                        egui_plot::Plot::new("agg_totals_plot")
-                                            .height(220.0)
-                                            .x_axis_label("Temps (période)")
-                                            .y_axis_label(y_label)
-                                            .x_axis_formatter(move |x, _| {
-                                                let idx = x.value.round() as isize;
-                                                if idx >= 0 {
-                                                    let idx = idx as usize;
-                                                    if idx < labels.len() {
-                                                        return labels[idx].clone();
-                                                    }
+                                            // TOTAL: somme de toutes les colonnes numériques
+                                            let mut sum = 0.0f64;
+                                            for &ci in &value_cols {
+                                                if let Ok(vals) = df.get_columns()[ci].f64() {
+                                                    if let Some(v) = vals.get(row) { sum += v; }
                                                 }
-                                                String::new()
-                                            })
-                                            .y_axis_formatter(move |y, _| { format!("{:.2}", y.value) })
-                                            .legend(egui_plot::Legend::default())
-                                            .show(ui, |plot_ui| {
-                                                // Palette simple de couleurs
-                                                let palette = [
-                                                    egui::Color32::from_rgb(52,120,246),
-                                                    egui::Color32::from_rgb(76,175,80),
-                                                    egui::Color32::from_rgb(255,193,7),
-                                                    egui::Color32::from_rgb(244,67,54),
-                                                    egui::Color32::from_rgb(156,39,176),
-                                                ];
-                                                for (i, (name, vals)) in series_data.iter().enumerate() {
-                                                    let points: Vec<[f64; 2]> = vals.iter().enumerate().map(|(j,&v)| [j as f64, v/scale]).collect();
-                                                    let line = egui_plot::Line::new(egui_plot::PlotPoints::from(points))
-                                                        .name(format!("{} ({}l·dm⁻²)", name, if suffix.is_empty(){""} else {suffix}))
-                                                        .color(palette[i % palette.len()]);
+                                            }
+                                            sum
+                                        };
+                                        series_vals.push(v);
+                                    }
+
+                                    let max_total = series_vals
+                                        .iter()
+                                        .cloned()
+                                        .fold(f64::NEG_INFINITY, f64::max);
+
+                                    let max_total = if max_total.is_finite() && max_total > 0.0 {
+                                        max_total
+                                    } else {
+                                        1.0
+                                    };
+
+                                    let (scale, suffix) = if max_total >= 1_000_000_000.0 {
+                                        (1_000_000_000.0, "G")
+                                    } else if max_total >= 1_000_000.0 {
+                                        (1_000_000.0, "M")
+                                    } else if max_total >= 1_000.0 {
+                                        (1_000.0, "k")
+                                    } else {
+                                        (1.0, "")
+                                    };
+
+                                    // Points (index, total mis à l'échelle) et formateur d'axe X avec libellés de période
+                                    let points: Vec<[f64; 2]> = series_vals
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, &v)| [i as f64, v / scale])
+                                        .collect();
+
+                                    let y_label = format!("Ju cumulé ({}l·dm⁻²)", if suffix.is_empty() { "" } else { suffix });
+
+                                    egui_plot::Plot::new("agg_totals_plot")
+                                        .height(220.0)
+                                        .x_axis_label("Temps (période)")
+                                        .y_axis_label(y_label)
+                                        .auto_bounds([true, true].into())
+                                        .x_axis_formatter(move |x, _| {
+                                            let idx = x.value.round() as isize;
+                                            if idx >= 0 {
+                                                let idx = idx as usize;
+                                                if idx < labels.len() {
+                                                    return labels[idx].clone();
+                                                }
+                                            }
+                                            String::new()
+                                        })
+                                        .y_axis_formatter(move |y, _| {
+                                            format!("{:.2}", y.value)
+                                        })
+                                        .legend(egui_plot::Legend::default())
+                                        .show(ui, |plot_ui| {
+                                            let series_name = if self.agg_plot_column == "TOTAL" { "TOTAL".to_string() } else { self.agg_plot_column.clone() };
+                                            let label = format!("{} ({}l·dm⁻²)", series_name, if suffix.is_empty() { "" } else { suffix });
+                                            let color = egui::Color32::from_rgb(52, 120, 246);
+                                            
+                                            match self.agg_chart_type {
+                                                AggChartType::Line => {
+                                                    let line = egui_plot::Line::new(egui_plot::PlotPoints::from(points.clone()))
+                                                        .name(label)
+                                                        .color(color);
                                                     plot_ui.line(line);
                                                 }
-                                            });
-                                    }
+                                                AggChartType::Bar => {
+                                                    let bars = egui_plot::BarChart::new(
+                                                        points.iter().map(|[x, y]| egui_plot::Bar::new(*x, *y).width(0.8)).collect()
+                                                    )
+                                                    .name(label)
+                                                    .color(color);
+                                                    plot_ui.bar_chart(bars);
+                                                }
+                                                AggChartType::Points => {
+                                                    let pts = egui_plot::Points::new(egui_plot::PlotPoints::from(points.clone()))
+                                                        .name(label)
+                                                        .color(color)
+                                                        .radius(4.0);
+                                                    plot_ui.points(pts);
+                                                }
+                                            }
+                                        });
                                 }
-                            });
+                            } else {
+                                ui.colored_label(egui::Color32::from_rgb(100, 200, 255), "Aucun résultat. Configurez et cliquez sur 'Calculer le cumul'.");
+                            }
                         });
                     });
                 }
@@ -2805,6 +3794,7 @@ impl eframe::App for TTDProcessApp {
                                                 let summary = &scenario.results_summary;
                                                 
                                                 use egui_extras::{TableBuilder, Column};
+                                                ui.push_id(format!("scenario_summary_{}", scenario.id), |ui| {
                                                 TableBuilder::new(ui)
                                                     .column(Column::auto())
                                                     .column(Column::remainder())
@@ -2834,6 +3824,7 @@ impl eframe::App for TTDProcessApp {
                                                             });
                                                         }
                                                     });
+                                                });
                                             });
                                             
                                             // Afficher les agrégations si disponibles
@@ -2846,6 +3837,7 @@ impl eframe::App for TTDProcessApp {
                                                     ui.label(egui::RichText::new("Statistiques Globales").strong().color(egui::Color32::from_rgb(100, 200, 255)));
                                                     
                                                     use egui_extras::{TableBuilder, Column};
+                                                    ui.push_id(format!("scenario_stats_global_{}", scenario.id), |ui| {
                                                     TableBuilder::new(ui)
                                                         .column(Column::auto())
                                                         .column(Column::remainder())
@@ -2867,10 +3859,12 @@ impl eframe::App for TTDProcessApp {
                                                                 row.col(|ui| { ui.label(format!("{:.4} / {:.4}", agg.global_min, agg.global_max)); });
                                                             });
                                                         });
+                                                    });
                                                     
                                                     ui.add_space(5.0);
                                                     ui.label(egui::RichText::new("Agrégations Temporelles").strong().color(egui::Color32::from_rgb(100, 200, 255)));
                                                     
+                                                    ui.push_id(format!("scenario_aggs_{}", scenario.id), |ui| {
                                                     TableBuilder::new(ui)
                                                         .column(Column::auto())
                                                         .column(Column::remainder())
@@ -2897,6 +3891,7 @@ impl eframe::App for TTDProcessApp {
                                                                 row.col(|ui| { ui.label(format!("{:.4}", agg.monthly_total)); });
                                                             });
                                                         });
+                                                    });
                                                 });
                                             }
                                         }
@@ -2913,25 +3908,51 @@ impl eframe::App for TTDProcessApp {
                         });
                         
                         ui.add_space(15.0);
-                        
-                        // Section 3: Comparaison
-                        ui.group(|ui| {
-                            ui.heading("📊 Comparaison de Scénarios");
-                            ui.separator();
-                            
-                            ui.label("💡 Sélectionnez plusieurs scénarios ci-dessus, puis allez dans l'onglet Visualisation pour comparer les résultats");
-                            
-                            ui.add_space(5.0);
-                            
-                            ui.colored_label(
-                                egui::Color32::from_rgb(100, 200, 255),
-                                "🚧 Fonctionnalité de comparaison à venir dans l'onglet Visualisation"
-                            );
-                        });
                     });
                 }
                 AppTab::Journal => {
                     ui.heading("📝 Journal Complet");
+                    ui.separator();
+                    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                        for entry in &self.log_entries {
+                            let color = match entry.level {
+                                LogLevel::Info => egui::Color32::from_rgb(158, 158, 158),
+                                LogLevel::Warning => egui::Color32::from_rgb(255, 193, 7),
+                                LogLevel::Error => egui::Color32::from_rgb(244, 67, 54),
+                                LogLevel::Success => egui::Color32::from_rgb(76, 175, 80),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.colored_label(color, format!("[{}]", entry.timestamp.format("%H:%M:%S")));
+                                ui.label(&entry.message);
+                            });
+                            ui.add_space(2.0);
+                        }
+                        if self.log_entries.is_empty() {
+                            ui.label("Aucun message pour le moment.");
+                        }
+                    });
+                }
+                AppTab::Documentation => {
+                    ui.heading("📖 Documentation");
+                    ui.separator();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.group(|ui| {
+                            ui.heading("🔰 Prise en main");
+                            ui.label("1. Onglet Importation: ouvrez un fichier, prévisualisez et chargez les données.");
+                            ui.label("2. Onglet Calculs: lancez les étapes (Tslope → Baseline → Delta‑T → Flux).");
+                            ui.label("3. Onglet Visualisation: choisissez Source et Colonnes via les menus.");
+                        });
+                        ui.add_space(8.0);
+                        ui.group(|ui| {
+                            ui.heading("🎬 Comparaison de scénarios");
+                            ui.label("Ouvrez ‘Comparaison de Scénarios’ puis cochez des colonnes par scénario. Les séries apparaissent sous ‘NomScénario::Colonne’.");
+                        });
+                        ui.add_space(8.0);
+                        ui.group(|ui| {
+                            ui.heading("📤 Exportation");
+                            ui.label("Menu du haut ‘Exporter’: choisissez l’élément (source, résultats, comparaison) puis CSV/XLSX.");
+                        });
+                    });
                 }
                 _ => {}
             }
